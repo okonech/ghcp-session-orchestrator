@@ -1,0 +1,16 @@
+{
+  "name": "@ghcp-mesh/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "bin": {
+    "ghcp-mesh": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -b tsconfig.json"
+  },
+  "dependencies": {
+    "@ghcp-mesh/extension": "*",
+    "@ghcp-mesh/shared": "*"
+  }
+}

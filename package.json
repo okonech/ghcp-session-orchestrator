@@ -1,0 +1,26 @@
+{
+  "name": "ghcp-session-orchestrator",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cross-VM real-time inter-session messaging, presence, and atomic task orchestration for GitHub Copilot CLI",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w @ghcp-mesh/shared && npm run build -w @ghcp-mesh/hub && npm run build -w @ghcp-mesh/extension && npm run build -w @ghcp-mesh/cli",
+    "typecheck": "tsc -b tsconfig.json",
+    "test": "node --test 'packages/*/dist/**/*.test.js'",
+    "check": "npm run build && npm run test",
+    "hub:dev": "node packages/hub/dist/index.js",
+    "clean": "rm -rf packages/*/dist *.tsbuildinfo packages/*/*.tsbuildinfo"
+  },
+  "devDependencies": {
+    "@types/node": "^25.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

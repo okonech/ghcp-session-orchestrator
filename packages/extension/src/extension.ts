@@ -1,0 +1,1185 @@
+import * as os from "node:os";
+import {
+  DEFAULT_HEARTBEAT_INTERVAL_MS,
+  formatPeerIdlePrompt,
+  formatPeerMessagePrompt,
+  formatTaskUnblockedPrompt,
+  previewText,
+  sanitizeAgentSource,
+  type HubPushEvent,
+  type PeerRecord,
+  type PeerStatus,
+} from "@ghcp-mesh/shared";
+import { joinSession, type JoinedSession, type ToolDefinition } from "@microsoft/copilot-sdk/extension";
+import { MeshClientError, MeshHubClient, MeshSseStream } from "./client.js";
+import {
+  deriveDefaultPeerName,
+  detectGitWorkspace,
+  loadMeshClientConfig,
+  loadMeshCredentials,
+  resolveDefaultChannels,
+  saveMeshCredentials,
+} from "./config.js";
+
+function jsonResult(data: unknown) {
+  return {
+    textResultForLlm: JSON.stringify(data, null, 2),
+    resultType: "success" as const,
+  };
+}
+
+function errorResult(err: unknown) {
+  const msg =
+    err instanceof MeshClientError
+      ? `[${err.code}] ${err.message}`
+      : err instanceof Error
+        ? err.message
+        : String(err);
+  return {
+    textResultForLlm: msg,
+    resultType: "failure" as const,
+    error: msg,
+  };
+}
+
+async function main(): Promise<void> {
+  const config = loadMeshClientConfig(process.env);
+  const git = detectGitWorkspace(process.cwd());
+  const host = os.hostname();
+
+  let sessionRef: JoinedSession | null = null;
+  let client: MeshHubClient | null = null;
+  let stream: MeshSseStream | null = null;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let currentPeer: PeerRecord | null = null;
+  let currentStatus: PeerStatus = "idle";
+  let muted = config?.autoWakeup === false;
+  let shuttingDown = false;
+  const deliveredMessageIds = new Set<string>();
+
+  const requireClient = (): { client: MeshHubClient; sessionId: string } => {
+    if (!client || !sessionRef) {
+      throw new Error(
+        "GHCP Mesh is not connected. Run `ghcp-mesh login --hub <url>` on this machine, then run `/mesh reconnect`.",
+      );
+    }
+    return { client, sessionId: sessionRef.sessionId };
+  };
+
+  const trackDelivered = (messageId: string): boolean => {
+    if (deliveredMessageIds.has(messageId)) return false;
+    deliveredMessageIds.add(messageId);
+    if (deliveredMessageIds.size > 1000) {
+      const oldest = deliveredMessageIds.values().next().value;
+      if (oldest) deliveredMessageIds.delete(oldest);
+    }
+    return true;
+  };
+
+  const registerCurrentPeer = async (
+    hubClient: MeshHubClient,
+    sessionId: string,
+    overrideName?: string,
+    overrideRole?: string,
+  ): Promise<PeerRecord> => {
+    const latestGit = detectGitWorkspace(process.cwd());
+    const activeConfig = loadMeshClientConfig(process.env) ?? config!;
+    const name =
+      overrideName ??
+      currentPeer?.name ??
+      deriveDefaultPeerName(sessionId, activeConfig, latestGit);
+    const role = overrideRole ?? currentPeer?.role ?? activeConfig?.role ?? null;
+    const defaultTopics = resolveDefaultChannels(activeConfig, latestGit);
+    const primaryChannel = currentPeer?.primaryChannel ?? defaultTopics.primaryChannel;
+    const channels = currentPeer
+      ? [...new Set([...currentPeer.channels, ...defaultTopics.channels])]
+      : defaultTopics.channels;
+
+    const { peer } = await hubClient.registerPeer({
+      sessionId,
+      name,
+      host,
+      repo: latestGit.repo,
+      branch: latestGit.branch,
+      cwd: latestGit.cwd,
+      role,
+      channel: primaryChannel,
+      channels,
+      transport: "extension-sse",
+      canPushWakeup: true,
+    });
+    currentPeer = peer;
+    return peer;
+  };
+
+  const handlePushEvent = async (event: HubPushEvent): Promise<void> => {
+    const session = sessionRef;
+    const hubClient = client;
+    if (!session || !hubClient || shuttingDown) return;
+
+    if (event.type === "message.created") {
+      const msg = event.message;
+      if (muted) {
+        await session.log(
+          `[mesh] muted incoming message ${msg.id} from ${msg.fromName} (still queued on hub; run /mesh unmute or mesh_read_inbox)`,
+          { level: "info", ephemeral: true },
+        );
+        return;
+      }
+      if (!trackDelivered(msg.id)) return;
+
+      const preview = previewText(msg.body, 110);
+      const runtimeMessageId = await session.send({
+        prompt: formatPeerMessagePrompt(msg),
+        displayPrompt: `[mesh:${msg.channel} ← ${msg.fromName} (${msg.mode})] ${preview}`,
+        source: sanitizeAgentSource(msg.fromName),
+        mode: msg.mode,
+      });
+
+      await hubClient.markDelivered(msg.id, session.sessionId, runtimeMessageId).catch(() => {});
+      return;
+    }
+
+    if (event.type === "peer.idle") {
+      if (muted) return;
+      await session.send({
+        prompt: formatPeerIdlePrompt(event.peer, event.previousStatus),
+        displayPrompt: `[mesh] peer ${event.peer.name} is now ${event.peer.status}`,
+        source: sanitizeAgentSource(event.peer.name),
+        mode: "enqueue",
+      });
+      return;
+    }
+
+    if (event.type === "task.unblocked") {
+      if (muted) return;
+      await session.send({
+        prompt: formatTaskUnblockedPrompt(event.task, event.completedDependencyId),
+        displayPrompt: `[mesh] task ${event.task.id} unblocked: ${event.task.title}`,
+        source: "agent-mesh-hub",
+        mode: "enqueue",
+      });
+    }
+  };
+
+  const connectToHub = async (session: JoinedSession): Promise<void> => {
+    const activeConfig = loadMeshClientConfig(process.env);
+    const activeCreds = loadMeshCredentials(process.env);
+    if (!activeConfig || !activeCreds?.accessToken) {
+      await session.log(
+        "[ghcp-mesh] Not logged in. Run `ghcp-mesh login --hub <url>` to connect this machine to your Hub.",
+        { level: "info", ephemeral: true },
+      );
+      return;
+    }
+
+    if (stream) {
+      await stream.stop();
+      stream = null;
+    }
+
+    const hubClient = new MeshHubClient(activeConfig.hubUrl, {
+      accessToken: activeCreds.accessToken,
+      expiresAt: activeCreds.expiresAt,
+      refreshToken: activeCreds.refreshToken,
+      onTokensRefreshed: (tokens) => {
+        saveMeshCredentials(
+          {
+            hubUrl: activeConfig.hubUrl,
+            accessToken: tokens.accessToken,
+            expiresAt: tokens.expiresAt,
+            refreshToken: tokens.refreshToken,
+            githubUserId: tokens.user.githubUserId,
+            login: tokens.user.login,
+            deviceId: tokens.deviceId,
+            deviceName: tokens.deviceName,
+          },
+          process.env,
+        );
+      },
+    });
+    client = hubClient;
+
+    const peer = await registerCurrentPeer(hubClient, session.sessionId);
+
+    stream = new MeshSseStream({
+      client: hubClient,
+      sessionId: session.sessionId,
+      initialAfterSeq: 0,
+      onEvent: (ev) => handlePushEvent(ev),
+      onPeerMissing: async () => {
+        await registerCurrentPeer(hubClient, session.sessionId);
+      },
+      onConnected: () => {
+        // Silent on routine ACA 210s rollovers.
+      },
+      onError: (err) => {
+        void session.log(`[ghcp-mesh] SSE reconnect error: ${err.message}`, {
+          level: "warning",
+          ephemeral: true,
+        });
+      },
+    });
+    stream.start();
+
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    heartbeatTimer = setInterval(() => {
+      if (!client || !sessionRef || shuttingDown) return;
+      const latestGit = detectGitWorkspace(process.cwd());
+      void client
+        .heartbeat(sessionRef.sessionId, {
+          status: currentStatus,
+          branch: latestGit.branch,
+          renewLeases: true,
+        })
+        .catch(() => {});
+    }, DEFAULT_HEARTBEAT_INTERVAL_MS);
+    heartbeatTimer.unref();
+
+    await session.log(
+      `[ghcp-mesh] Connected as "${peer.name}" [topics: ${peer.channels.join(", ")}] to ${activeConfig.hubUrl} (${git.repo || "no-repo"}${git.branch ? `@${git.branch}` : ""})`,
+      { level: "info", ephemeral: true },
+    );
+  };
+
+  const cleanup = async (): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (stream) {
+      await stream.stop();
+      stream = null;
+    }
+    if (client && sessionRef) {
+      await client.markOffline(sessionRef.sessionId).catch(() => {});
+    }
+  };
+
+  const tools: ToolDefinition[] = [
+    {
+      name: "mesh_whoami",
+      description:
+        "Show this session's mesh peer identity (name, session ID, host, repo, branch, role, hub URL, connection state).",
+      parameters: { type: "object", properties: {} },
+      skipPermission: true,
+      handler: async () => {
+        return jsonResult({
+          connected: Boolean(stream?.isConnected),
+          hubUrl: client?.hubUrl ?? null,
+          muted,
+          status: currentStatus,
+          peer: currentPeer,
+        });
+      },
+    },
+    {
+      name: "mesh_set_identity",
+      description:
+        "Rename this session peer or update its declared role/specialty (e.g. 'backend-api', 'frontend', 'tests') on the Hub.",
+      parameters: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "New human-friendly peer name (alphanumeric/hyphens)" },
+          role: { type: "string", description: "Short description of this session's role or focus" },
+        },
+      },
+      skipPermission: true,
+      handler: async (args: { name?: string; role?: string }) => {
+        try {
+          const { client: hub, sessionId } = requireClient();
+          const { peer } = await hub.updatePeer(sessionId, {
+            ...(args.name ? { name: args.name } : {}),
+            ...(args.role !== undefined ? { role: args.role } : {}),
+          });
+          currentPeer = peer;
+          return jsonResult({ peer });
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    },
+    {
+      name: "mesh_join_channel",
+      description:
+        "Opt this session into an additional pub/sub topic/channel (e.g., 'magic-app', 'okonech/magic-app', or 'shared-infra') so it can discover and exchange messages/tasks/locks with peers subscribed to that topic.",
+      parameters: {
+        type: "object",
+        required: ["channel"],
+        properties: {
+          channel: { type: "string", description: "Topic/channel name to subscribe to" },
+          set_primary: {
+            type: "boolean",
+            description: "Also make this topic the session's primary/default topic for broadcasts, tasks, and locks",
+          },
+        },
+      },
+      skipPermission: true,
+      handler: async (args: { channel: string; set_primary?: boolean }) => {
+        try {
+          const { client: hub, sessionId } = requireClient();
+          const { peer } = await hub.joinChannel(sessionId, args.channel, args.set_primary ?? false);
+          currentPeer = peer;
+          return jsonResult({ peer });
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    },
+    {
+      name: "mesh_leave_channel",
+      description:
+        "Opt this session out of a pub/sub topic/channel (cannot leave your last remaining topic).",
+      parameters: {
+        type: "object",
+        required: ["channel"],
+        properties: {
+          channel: { type: "string", description: "Topic/channel name to unsubscribe from" },
+        },
+      },
+      skipPermission: true,
+      handler: async (args: { channel: string }) => {
+        try {
+          const { client: hub, sessionId } = requireClient();
+          const { peer } = await hub.leaveChannel(sessionId, args.channel);
+          currentPeer = peer;
+          return jsonResult({ peer });
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    },
+    {
+      name: "mesh_list_peers",
+      description:
+        "List other Copilot CLI sessions sharing at least one topic/channel with this session (strictly isolated from unrelated project topics).",
+      parameters: {
+        type: "object",
+        properties: {
+          channel: { type: "string", description: "Optional specific subscribed topic/channel to filter by" },
+          include_offline: { type: "boolean", description: "Include recently offline peers (default false)" },
+          repo: { type: "string", description: "Filter by repository name" },
+          role: { type: "string", description: "Filter by peer role" },
+        },
+      },
+      skipPermission: true,
+      handler: async (args: {
+        channel?: string;
+        include_offline?: boolean;
+        repo?: string;
+        role?: string;
+      }) => {
+        try {
+          const { client: hub, sessionId } = requireClient();
+          const res = await hub.listPeers({
+            forSessionId: sessionId,
+            channel: args.channel,
+            includeOffline: args.include_offline ?? false,
+            repo: args.repo,
+            role: args.role,
+          });
+          return jsonResult({
+            self: currentPeer
+              ? {
+                  name: currentPeer.name,
+                  sessionId: currentPeer.sessionId,
+                  primaryChannel: currentPeer.primaryChannel,
+                  channels: currentPeer.channels,
+                }
+              : null,
+            peers: res.peers,
+          });
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    },
+    {
+      name: "mesh_send_message",
+      description:
+        "Send a real-time durable message to another Copilot session sharing a topic/channel. Automatically wakes the recipient if idle or queues/steers it if busy.",
+      parameters: {
+        type: "object",
+        required: ["to", "body"],
+        properties: {
+          to: { type: "string", description: "Target peer name or session ID (from mesh_list_peers)" },
+          channel: { type: "string", description: "Optional explicit shared topic/channel" },
+          body: { type: "string", description: "Concise message body, including branch/commit SHAs or specific questions" },
+          mode: {
+            type: "string",
+            enum: ["enqueue", "immediate"],
+            description: "Use 'enqueue' for normal handoffs (default); 'immediate' only for urgent conflicts/corrections.",
+          },
+          reply_requested: {
+            type: "boolean",
+            description: "Set false for pure FYI/status notices so peers do not waste turns sending courtesy acknowledgements.",
+          },
+          thread_id: { type: "string", description: "Optional thread ID when replying to an incoming peer message" },
+          hop_count: {
+            type: "number",
+            description: "Pass incoming message's hopCount + 1 when replying in a thread to enforce loop protection.",
+          },
+          idempotency_key: { type: "string", description: "Optional deduplication key" },
+        },
+      },
+      skipPermission: true,
+      handler: async (args: {
+        to: string;
+        channel?: string;
+        body: string;
+        mode?: "enqueue" | "immediate";
+        reply_requested?: boolean;
+        thread_id?: string;
+        hop_count?: number;
+        idempotency_key?: string;
+      }) => {
+        try {
+          const { client: hub, sessionId } = requireClient();
+          const res = await hub.sendMessage({
+            fromSessionId: sessionId,
+            to: args.to,
+            channel: args.channel,
+            body: args.body,
+            mode: args.mode ?? "enqueue",
+            replyRequested: args.reply_requested ?? true,
+            threadId: args.thread_id,
+            hopCount: args.hop_count,
+            idempotencyKey: args.idempotency_key,
+          });
+          return jsonResult(res);
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    },
+    {
+      name: "mesh_broadcast",
+      description:
+        "Broadcast a notice to online peers within a topic/channel (defaults to this session's primary topic). Defaults to reply_requested=false.",
+      parameters: {
+        type: "object",
+        required: ["body"],
+        properties: {
+          channel: { type: "string", description: "Subscribed topic/channel to broadcast to (defaults to primary topic)" },
+          body: { type: "string", description: "Announcement text" },
+          mode: { type: "string", enum: ["enqueue", "immediate"] },
+          reply_requested: { type: "boolean" },
+          repo: { type: "string" },
+          role: { type: "string" },
+        },
+      },
+      skipPermission: true,
+      handler: async (args: {
+        channel?: string;
+        body: string;
+        mode?: "enqueue" | "immediate";
+        reply_requested?: boolean;
+        repo?: string;
+        role?: string;
+      }) => {
+        try {
+          const { client: hub, sessionId } = requireClient();
+          const res = await hub.broadcast({
+            fromSessionId: sessionId,
+            channel: args.channel,
+            body: args.body,
+            mode: args.mode ?? "enqueue",
+            replyRequested: args.reply_requested ?? false,
+            repo: args.repo,
+            role: args.role,
+          });
+          return jsonResult(res);
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    },
+    {
+      name: "mesh_read_inbox",
+      description: "Read pending, delivered, or acknowledged messages sent to this session (optionally filtered by topic).",
+      parameters: {
+        type: "object",
+        properties: {
+          channel: { type: "string" },
+          status: { type: "string", enum: ["queued", "delivered", "acked", "pending"] },
+          limit: { type: "number" },
+        },
+      },
+      skipPermission: true,
+      handler: async (args: {
+        channel?: string;
+        status?: "queued" | "delivered" | "acked" | "pending";
+        limit?: number;
+      }) => {
+        try {
+          const { client: hub, sessionId } = requireClient();
+          const res = await hub.readInbox(sessionId, {
+            channel: args.channel,
+            status: args.status ?? "pending",
+            limit: args.limit ?? 25,
+          });
+          return jsonResult(res);
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    },
+    {
+      name: "mesh_ack_message",
+      description: "Mark an incoming peer message as acknowledged/handled on the Hub.",
+      parameters: {
+        type: "object",
+        required: ["message_id"],
+        properties: {
+          message_id: { type: "string" },
+          note: { type: "string", description: "Optional short resolution note" },
+        },
+      },
+      skipPermission: true,
+      handler: async (args: { message_id: string; note?: string }) => {
+        try {
+          const { client: hub, sessionId } = requireClient();
+          const res = await hub.ackMessage(args.message_id, sessionId, args.note);
+          return jsonResult(res);
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    },
+    {
+      name: "mesh_watch_peer",
+      description:
+        "Subscribe to be woken up automatically when a busy peer in a shared topic finishes its turn (becomes idle) or goes offline.",
+      parameters: {
+        type: "object",
+        required: ["target"],
+        properties: {
+          target: { type: "string", description: "Target peer name or session ID" },
+          channel: { type: "string", description: "Optional explicit shared topic/channel" },
+          one_shot: { type: "boolean", description: "Notify once then remove subscription (default true)" },
+        },
+      },
+      skipPermission: true,
+      handler: async (args: { target: string; channel?: string; one_shot?: boolean }) => {
+        try {
+          const { client: hub, sessionId } = requireClient();
+          const res = await hub.watchPeer(sessionId, {
+            target: args.target,
+            channel: args.channel,
+            oneShot: args.one_shot ?? true,
+          });
+          return jsonResult(res);
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    },
+    {
+      name: "mesh_create_task",
+      description:
+        "Create a durable task on the topic-scoped atomic task board (replaces shared session-management files). Supports depends_on prerequisites within the same topic.",
+      parameters: {
+        type: "object",
+        required: ["title"],
+        properties: {
+          title: { type: "string" },
+          description: { type: "string" },
+          channel: { type: "string", description: "Subscribed topic/channel (defaults to your primary topic)" },
+          priority: { type: "number", description: "0-100, higher runs first (default 50)" },
+          depends_on: { type: "array", items: { type: "string" }, description: "Prerequisite task IDs" },
+          labels: { type: "array", items: { type: "string" } },
+          branch: { type: "string" },
+        },
+      },
+      skipPermission: true,
+      handler: async (args: {
+        title: string;
+        description?: string;
+        channel?: string;
+        priority?: number;
+        depends_on?: string[];
+        labels?: string[];
+        branch?: string;
+      }) => {
+        try {
+          const { client: hub, sessionId } = requireClient();
+          const res = await hub.createTask({
+            title: args.title,
+            description: args.description,
+            channel: args.channel,
+            priority: args.priority,
+            dependsOn: args.depends_on,
+            labels: args.labels,
+            branch: args.branch ?? null,
+            createdBySessionId: sessionId,
+          });
+          return jsonResult(res);
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    },
+    {
+      name: "mesh_list_tasks",
+      description:
+        "List tasks visible in your subscribed topics/channels. Set ready_only=true to list open tasks with all dependencies completed.",
+      parameters: {
+        type: "object",
+        properties: {
+          channel: { type: "string", description: "Optional specific subscribed topic/channel" },
+          status: {
+            type: "string",
+            enum: ["open", "claimed", "in_progress", "blocked", "completed", "failed", "cancelled"],
+          },
+          assignee: { type: "string" },
+          ready_only: { type: "boolean" },
+        },
+      },
+      skipPermission: true,
+      handler: async (args: {
+        channel?: string;
+        status?: "open" | "claimed" | "in_progress" | "blocked" | "completed" | "failed" | "cancelled";
+        assignee?: string;
+        ready_only?: boolean;
+      }) => {
+        try {
+          const { client: hub, sessionId } = requireClient();
+          const res = await hub.listTasks({
+            forSessionId: sessionId,
+            channel: args.channel,
+            status: args.status,
+            assignee: args.assignee,
+            readyOnly: args.ready_only,
+          });
+          return jsonResult(res);
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    },
+    {
+      name: "mesh_claim_task",
+      description:
+        "Atomically claim an open, unblocked task with a renewable lease (prevents race conditions between VMs).",
+      parameters: {
+        type: "object",
+        required: ["task_id"],
+        properties: {
+          task_id: { type: "string" },
+          branch: { type: "string", description: "Dedicated git branch for this task" },
+          lease_seconds: { type: "number" },
+        },
+      },
+      skipPermission: true,
+      handler: async (args: { task_id: string; branch?: string; lease_seconds?: number }) => {
+        try {
+          const { client: hub, sessionId } = requireClient();
+          const res = await hub.claimTask(args.task_id, {
+            sessionId,
+            branch: args.branch,
+            leaseSeconds: args.lease_seconds,
+          });
+          return jsonResult(res);
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    },
+    {
+      name: "mesh_update_task",
+      description: "Update progress notes, branch, or status for a task claimed by this session.",
+      parameters: {
+        type: "object",
+        required: ["task_id"],
+        properties: {
+          task_id: { type: "string" },
+          status: { type: "string", enum: ["claimed", "in_progress", "blocked"] },
+          progress_note: { type: "string" },
+          branch: { type: "string" },
+        },
+      },
+      skipPermission: true,
+      handler: async (args: {
+        task_id: string;
+        status?: "claimed" | "in_progress" | "blocked";
+        progress_note?: string;
+        branch?: string;
+      }) => {
+        try {
+          const { client: hub, sessionId } = requireClient();
+          const res = await hub.updateTask(args.task_id, {
+            sessionId,
+            status: args.status,
+            progressNote: args.progress_note,
+            branch: args.branch,
+          });
+          return jsonResult(res);
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    },
+    {
+      name: "mesh_complete_task",
+      description:
+        "Mark a claimed task completed (or failed/cancelled), recording summary, commit SHA, and PR URL. Automatically unblocks dependent tasks and notifies idle peers.",
+      parameters: {
+        type: "object",
+        required: ["task_id"],
+        properties: {
+          task_id: { type: "string" },
+          status: { type: "string", enum: ["completed", "failed", "cancelled"] },
+          summary: { type: "string" },
+          commit_sha: { type: "string" },
+          pr_url: { type: "string" },
+          notify_peers: { type: "boolean" },
+        },
+      },
+      skipPermission: true,
+      handler: async (args: {
+        task_id: string;
+        status?: "completed" | "failed" | "cancelled";
+        summary?: string;
+        commit_sha?: string;
+        pr_url?: string;
+        notify_peers?: boolean;
+      }) => {
+        try {
+          const { client: hub, sessionId } = requireClient();
+          const res = await hub.completeTask(args.task_id, {
+            sessionId,
+            status: args.status ?? "completed",
+            summary: args.summary ?? "",
+            commitSha: args.commit_sha ?? null,
+            prUrl: args.pr_url ?? null,
+            notifyPeers: args.notify_peers ?? true,
+          });
+          return jsonResult(res);
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    },
+    {
+      name: "mesh_release_task",
+      description: "Release a claimed task back to open so another session can pick it up.",
+      parameters: {
+        type: "object",
+        required: ["task_id"],
+        properties: {
+          task_id: { type: "string" },
+          reason: { type: "string" },
+          force: { type: "boolean" },
+        },
+      },
+      skipPermission: true,
+      handler: async (args: { task_id: string; reason?: string; force?: boolean }) => {
+        try {
+          const { client: hub, sessionId } = requireClient();
+          const res = await hub.releaseTask(args.task_id, {
+            sessionId,
+            reason: args.reason,
+            force: args.force,
+          });
+          return jsonResult(res);
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    },
+    {
+      name: "mesh_acquire_lock",
+      description:
+        "Acquire a topic-scoped lease-backed advisory lock on a shared resource (e.g., 'branch:main' before pushing/integrating, or 'file:schema.sql').",
+      parameters: {
+        type: "object",
+        required: ["resource"],
+        properties: {
+          resource: { type: "string" },
+          channel: { type: "string", description: "Subscribed topic/channel (defaults to your primary topic)" },
+          reason: { type: "string" },
+          lease_seconds: { type: "number" },
+        },
+      },
+      skipPermission: true,
+      handler: async (args: {
+        resource: string;
+        channel?: string;
+        reason?: string;
+        lease_seconds?: number;
+      }) => {
+        try {
+          const { client: hub, sessionId } = requireClient();
+          const res = await hub.acquireLock({
+            sessionId,
+            channel: args.channel,
+            resource: args.resource,
+            reason: args.reason ?? null,
+            leaseSeconds: args.lease_seconds,
+          });
+          return jsonResult(res);
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    },
+    {
+      name: "mesh_release_lock",
+      description: "Release a previously acquired topic-scoped advisory lock.",
+      parameters: {
+        type: "object",
+        required: ["resource"],
+        properties: {
+          resource: { type: "string" },
+          channel: { type: "string", description: "Topic/channel (defaults to your primary topic)" },
+          force: { type: "boolean" },
+        },
+      },
+      skipPermission: true,
+      handler: async (args: { resource: string; channel?: string; force?: boolean }) => {
+        try {
+          const { client: hub, sessionId } = requireClient();
+          const res = await hub.releaseLock({
+            sessionId,
+            channel: args.channel,
+            resource: args.resource,
+            force: args.force,
+          });
+          return jsonResult(res);
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    },
+    {
+      name: "mesh_list_locks",
+      description: "List active advisory locks held by peers in your subscribed topics/channels.",
+      parameters: {
+        type: "object",
+        properties: {
+          channel: { type: "string", description: "Optional specific subscribed topic/channel" },
+        },
+      },
+      skipPermission: true,
+      handler: async (args: { channel?: string }) => {
+        try {
+          const { client: hub, sessionId } = requireClient();
+          const res = await hub.listLocks({
+            forSessionId: sessionId,
+            channel: args.channel,
+          });
+          return jsonResult(res);
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    },
+  ];
+
+  const handleMeshSlashCommand = async (rawArgs: string): Promise<void> => {
+    const session = sessionRef;
+    if (!session) return;
+    const trimmed = rawArgs.trim();
+    const [sub = "status", ...rest] = trimmed ? trimmed.split(/\s+/) : ["status"];
+    const tail = rest.join(" ").trim();
+
+    try {
+      switch (sub.toLowerCase()) {
+        case "help": {
+          await session.log(
+            [
+              "GHCP Mesh commands:",
+              "  /mesh status                  Show connection, peer identity, topics, and scoped counts",
+              "  /mesh topics                  Show topics/channels this session is subscribed to",
+              "  /mesh join <topic> [--primary] Opt into an additional pub/sub topic/channel",
+              "  /mesh leave <topic>           Unsubscribe from a topic/channel",
+              "  /mesh peers [topic]           List sessions sharing your topic(s)",
+              "  /mesh name <peer-name>        Rename this session",
+              "  /mesh role <role-text>        Set this session's role/specialty",
+              "  /mesh send <peer> <msg>       Send a direct message to a peer in a shared topic",
+              "  /mesh tasks [topic]           List tasks in your subscribed topic(s)",
+              "  /mesh locks [topic]           List active advisory locks in your subscribed topic(s)",
+              "  /mesh mute | unmute           Pause/resume automatic peer wakeups",
+              "  /mesh reconnect               Reconnect to the Hub",
+            ].join("\n"),
+            { level: "info", ephemeral: true },
+          );
+          return;
+        }
+        case "topics":
+        case "channels": {
+          if (!currentPeer) {
+            await session.log("[ghcp-mesh] Not registered yet. Run /mesh reconnect.", {
+              level: "warning",
+              ephemeral: true,
+            });
+            return;
+          }
+          const formatted = currentPeer.channels
+            .map((c) => (c === currentPeer!.primaryChannel ? `${c} (primary)` : c))
+            .join(", ");
+          await session.log(`[ghcp-mesh] Subscribed topics: ${formatted}`, {
+            level: "info",
+            ephemeral: true,
+          });
+          return;
+        }
+        case "join": {
+          const setPrimary = rest.includes("--primary");
+          const topic = rest.find((a) => !a.startsWith("--"));
+          if (!topic) {
+            await session.log("Usage: /mesh join <topic> [--primary]", {
+              level: "warning",
+              ephemeral: true,
+            });
+            return;
+          }
+          const { client: hub, sessionId } = requireClient();
+          const { peer } = await hub.joinChannel(sessionId, topic, setPrimary);
+          currentPeer = peer;
+          await session.log(
+            `[ghcp-mesh] Joined topic "${topic}". Active topics: ${peer.channels.join(", ")} (primary: ${peer.primaryChannel})`,
+            { level: "info", ephemeral: true },
+          );
+          return;
+        }
+        case "leave": {
+          const topic = rest[0];
+          if (!topic) {
+            await session.log("Usage: /mesh leave <topic>", {
+              level: "warning",
+              ephemeral: true,
+            });
+            return;
+          }
+          const { client: hub, sessionId } = requireClient();
+          const { peer } = await hub.leaveChannel(sessionId, topic);
+          currentPeer = peer;
+          await session.log(
+            `[ghcp-mesh] Left topic "${topic}". Active topics: ${peer.channels.join(", ")} (primary: ${peer.primaryChannel})`,
+            { level: "info", ephemeral: true },
+          );
+          return;
+        }
+        case "mute": {
+          muted = true;
+          await session.log("[ghcp-mesh] Incoming peer wakeups muted (messages remain queued on Hub).", {
+            level: "info",
+            ephemeral: true,
+          });
+          return;
+        }
+        case "unmute": {
+          muted = false;
+          await session.log("[ghcp-mesh] Incoming peer wakeups resumed.", {
+            level: "info",
+            ephemeral: true,
+          });
+          if (stream) stream.reconnectNow();
+          return;
+        }
+        case "reconnect": {
+          await connectToHub(session);
+          return;
+        }
+        case "name": {
+          if (!tail) {
+            await session.log("Usage: /mesh name <new-peer-name>", { level: "warning", ephemeral: true });
+            return;
+          }
+          const { client: hub, sessionId } = requireClient();
+          const { peer } = await hub.updatePeer(sessionId, { name: tail });
+          currentPeer = peer;
+          await session.log(`[ghcp-mesh] Renamed peer to "${peer.name}".`, {
+            level: "info",
+            ephemeral: true,
+          });
+          return;
+        }
+        case "role": {
+          if (!tail) {
+            await session.log("Usage: /mesh role <role-description>", { level: "warning", ephemeral: true });
+            return;
+          }
+          const { client: hub, sessionId } = requireClient();
+          const { peer } = await hub.updatePeer(sessionId, { role: tail });
+          currentPeer = peer;
+          await session.log(`[ghcp-mesh] Updated role to "${peer.role}".`, {
+            level: "info",
+            ephemeral: true,
+          });
+          return;
+        }
+        case "peers": {
+          const { client: hub, sessionId } = requireClient();
+          const { peers } = await hub.listPeers({
+            forSessionId: sessionId,
+            channel: rest[0],
+            includeOffline: true,
+          });
+          if (peers.length === 0) {
+            await session.log("[ghcp-mesh] No peers in your topic(s).", { level: "info", ephemeral: true });
+            return;
+          }
+          const lines = peers.map(
+            (p) =>
+              `  ${p.sessionId === session.sessionId ? "*" : " "} ${p.name} [${p.status}] topics=[${p.channels.join(",")}] host=${p.host} repo=${p.repo ?? "-"}${p.branch ? `@${p.branch}` : ""}${p.role ? ` role=${p.role}` : ""}`,
+          );
+          await session.log(`[ghcp-mesh] Peers (${peers.length}):\n${lines.join("\n")}`, {
+            level: "info",
+            ephemeral: true,
+          });
+          return;
+        }
+        case "send": {
+          const [target, ...msgParts] = rest;
+          const body = msgParts.join(" ").trim();
+          if (!target || !body) {
+            await session.log("Usage: /mesh send <peer-name> <message>", {
+              level: "warning",
+              ephemeral: true,
+            });
+            return;
+          }
+          const { client: hub, sessionId } = requireClient();
+          const res = await hub.sendMessage({
+            fromSessionId: sessionId,
+            to: target,
+            body,
+            mode: "enqueue",
+            replyRequested: true,
+          });
+          await session.log(
+            `[ghcp-mesh] Sent ${res.message.id} [${res.message.channel}] → ${res.message.toName} (${res.pushedLive ? "pushed live" : "queued"})`,
+            { level: "info", ephemeral: true },
+          );
+          return;
+        }
+        case "tasks": {
+          const { client: hub, sessionId } = requireClient();
+          const { tasks } = await hub.listTasks({
+            forSessionId: sessionId,
+            channel: rest[0],
+          });
+          if (tasks.length === 0) {
+            await session.log("[ghcp-mesh] No tasks in your topic(s).", { level: "info", ephemeral: true });
+            return;
+          }
+          const lines = tasks.map(
+            (t) =>
+              `  ${t.id} [${t.channel}] [${t.status}] p=${t.priority} ${t.title}${t.ownerName ? ` (owner=${t.ownerName})` : ""}${t.dependsOn.length ? ` deps=[${t.dependsOn.join(",")}]` : ""}`,
+          );
+          await session.log(`[ghcp-mesh] Tasks (${tasks.length}):\n${lines.join("\n")}`, {
+            level: "info",
+            ephemeral: true,
+          });
+          return;
+        }
+        case "locks": {
+          const { client: hub, sessionId } = requireClient();
+          const { locks } = await hub.listLocks({
+            forSessionId: sessionId,
+            channel: rest[0],
+          });
+          if (locks.length === 0) {
+            await session.log("[ghcp-mesh] No active advisory locks in your topic(s).", { level: "info", ephemeral: true });
+            return;
+          }
+          const lines = locks.map(
+            (l) => `  [${l.channel}] ${l.resource} held by ${l.ownerName} until ${l.leaseExpiresAt}${l.reason ? ` (${l.reason})` : ""}`,
+          );
+          await session.log(`[ghcp-mesh] Locks (${locks.length}):\n${lines.join("\n")}`, {
+            level: "info",
+            ephemeral: true,
+          });
+          return;
+        }
+        case "status":
+        default: {
+          if (!client) {
+            await session.log(
+              "[ghcp-mesh] Disconnected. Run `ghcp-mesh login --hub <url>` then `/mesh reconnect`.",
+              { level: "warning", ephemeral: true },
+            );
+            return;
+          }
+          const [{ peers }, { tasks }, { locks }] = await Promise.all([
+            client.listPeers({ forSessionId: session.sessionId, includeOffline: false }),
+            client.listTasks({ forSessionId: session.sessionId, status: "open" }),
+            client.listLocks({ forSessionId: session.sessionId }),
+          ]);
+          const topicList = currentPeer ? currentPeer.channels.join(", ") : "?";
+          await session.log(
+            `[ghcp-mesh] Peer: ${currentPeer?.name ?? "?"} (${currentStatus}) | Topics: [${topicList}] | Hub: ${client.hubUrl} | SSE: ${stream?.isConnected ? "live" : "reconnecting"} | Muted: ${muted} | Visible online peers: ${peers.length} | Open tasks: ${tasks.length} | Locks: ${locks.length}`,
+            { level: "info", ephemeral: true },
+          );
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await session.log(`[ghcp-mesh] Error: ${msg}`, { level: "error", ephemeral: true });
+    }
+  };
+
+  const session = await joinSession({
+    tools: {
+      definitions: tools,
+    },
+    hooks: {
+      handlers: {
+        onSessionEnd: async () => {
+          await cleanup();
+        },
+      },
+    },
+    interaction: {
+      commands: [
+        {
+          name: "mesh",
+          description: "Inspect and control cross-VM Copilot session mesh (peers, send, tasks, locks, mute)",
+          handler: async (ctx) => {
+            await handleMeshSlashCommand(ctx.args);
+          },
+        },
+      ],
+    },
+  });
+  sessionRef = session;
+
+  const pushStatus = (nextStatus: PeerStatus) => {
+    if (currentStatus === nextStatus) return;
+    currentStatus = nextStatus;
+    if (!client || shuttingDown) return;
+    void client.updatePeer(session.sessionId, { status: nextStatus }).catch(() => {});
+  };
+
+  session.on("assistant.turn_start", () => pushStatus("busy"));
+  session.on("session.idle", () => pushStatus("idle"));
+  session.on("session.shutdown", () => {
+    void cleanup();
+  });
+
+  process.on("SIGTERM", () => {
+    void cleanup().finally(() => process.exit(0));
+  });
+  process.on("SIGINT", () => {
+    void cleanup().finally(() => process.exit(0));
+  });
+
+  try {
+    await connectToHub(session);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await session.log(`[ghcp-mesh] Startup connection failed (retry with /mesh reconnect): ${msg}`, {
+      level: "warning",
+      ephemeral: true,
+    });
+  }
+}
+
+main().catch((err) => {
+  console.error("[ghcp-mesh] fatal extension error:", err);
+  process.exit(1);
+});

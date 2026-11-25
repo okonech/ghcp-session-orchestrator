@@ -1,0 +1,23 @@
+{
+  "name": "@ghcp-mesh/extension",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./extension.mjs": "./dist/extension.mjs"
+  },
+  "scripts": {
+    "build": "tsc -b tsconfig.json && esbuild src/extension.ts --bundle --platform=node --format=esm --target=node22 --external:@microsoft/copilot-sdk/extension --outfile=dist/extension.mjs"
+  },
+  "dependencies": {
+    "@ghcp-mesh/shared": "*"
+  },
+  "devDependencies": {
+    "@ghcp-mesh/hub": "*"
+  }
+}

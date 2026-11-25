@@ -1,0 +1,15 @@
+node_modules
+packages/*/dist
+*.tsbuildinfo
+packages/*/*.tsbuildinfo
+.git
+.env
+.env.*
+!.env.example
+data
+*.db
+*.db-wal
+*.db-shm
+infra
+docs
+README.md

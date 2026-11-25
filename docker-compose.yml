@@ -1,0 +1,26 @@
+services:
+  hub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${HUB_PORT:-8787}:8080"
+    environment:
+      HUB_HOST: "0.0.0.0"
+      HUB_PORT: "8080"
+      HUB_PUBLIC_URL: "${HUB_PUBLIC_URL:-http://localhost:8787}"
+      HUB_DB_PATH: "/tmp/ghcp-mesh.db"
+      HUB_BACKUP_PATH: "/mnt/data/ghcp-mesh.db"
+      HUB_AUTH_MODE: "${HUB_AUTH_MODE:-dev}"
+      HUB_DEV_TOKEN: "${HUB_DEV_TOKEN:-local-dev-mesh-token}"
+      HUB_SIGNING_SECRET: "${HUB_SIGNING_SECRET:-}"
+      HUB_GITHUB_OAUTH_CLIENT_ID: "${HUB_GITHUB_OAUTH_CLIENT_ID:-}"
+      HUB_ALLOWED_GITHUB_USER_IDS: "${HUB_ALLOWED_GITHUB_USER_IDS:-}"
+      HUB_ALLOWED_GITHUB_LOGINS: "${HUB_ALLOWED_GITHUB_LOGINS:-}"
+      HUB_ALLOW_GH_TOKEN_EXCHANGE: "${HUB_ALLOW_GH_TOKEN_EXCHANGE:-false}"
+    volumes:
+      - hub_data:/mnt/data
+    restart: unless-stopped
+
+volumes:
+  hub_data:
