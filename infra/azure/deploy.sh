@@ -27,6 +27,7 @@ RG="${AZURE_RESOURCE_GROUP:-rg-ghcp-mesh}"
 LOCATION="${AZURE_LOCATION:-eastus2}"
 APP_NAME="${AZURE_APP_NAME:-ghcp-mesh-hub}"
 MIN_REPLICAS="${AZURE_MIN_REPLICAS:-0}"
+COOLDOWN_PERIOD="${AZURE_COOLDOWN_PERIOD:-1800}"
 AUTH_MODE="${HUB_AUTH_MODE:-github-device}"
 IMAGE_TAG="${AZURE_IMAGE_TAG:-$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || date +%Y%m%d%H%M%S)}"
 
@@ -99,6 +100,7 @@ DEPLOY_OUTPUT="$(
       acrName="${ACR_NAME}" \
       acrResourceGroup="${ACR_RG}" \
       minReplicas="${MIN_REPLICAS}" \
+      cooldownPeriod="${COOLDOWN_PERIOD}" \
       hubAuthMode="${AUTH_MODE}" \
       githubOAuthClientId="${HUB_GITHUB_OAUTH_CLIENT_ID:-}" \
       allowedGithubUserIds="${HUB_ALLOWED_GITHUB_USER_IDS:-}" \

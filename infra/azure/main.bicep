@@ -18,6 +18,11 @@ param acrResourceGroup string = ''
 @maxValue(1)
 param minReplicas int = 0
 
+@description('Seconds of zero traffic before scaling down to minReplicas (default 1800 = 30 minutes).')
+@minValue(60)
+@maxValue(3600)
+param cooldownPeriod int = 1800
+
 @description('Hub auth mode: "github-device" (recommended) or "dev".')
 @allowed(['github-device', 'dev'])
 param hubAuthMode string = 'github-device'
@@ -282,7 +287,7 @@ resource containerApp 'Microsoft.App/containerApps@2025-01-01' = {
         minReplicas: minReplicas
         // Single-writer SQLite requires maxReplicas = 1.
         maxReplicas: 1
-        cooldownPeriod: 300
+        cooldownPeriod: cooldownPeriod
       }
     }
   }
