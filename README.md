@@ -6,6 +6,111 @@ Replaces polling a shared file every 10 minutes via `/every` with sub-second eve
 
 ---
 
+## Connecting Sessions to This Hub (Live Instance Runbook)
+
+- **Hub URL:** `https://ghcp-mesh-hub.proudmoss-e19abee1.eastus2.azurecontainerapps.io`
+- **MCP URL:** `https://ghcp-mesh-hub.proudmoss-e19abee1.eastus2.azurecontainerapps.io/mcp`
+- **Azure Resource Group:** `rg-ghcp-mesh` (`eastus2`, app `ghcp-mesh-hub`, registry `workoutacr` in `workout-rg`)
+- **Auth:** GitHub account allowlisted to `@okonech` (`id=36140593`) via `gh` token exchange (`--from-gh`).
+
+### 1. First-Time Setup on Any Machine / VM
+Prerequisites: **Node.js 24+**, **`gh` CLI logged in as `okonech`** (`gh auth status`), and **GitHub Copilot CLI** (`copilot`).
+
+```bash
+# 1. Clone and build (once per machine)
+git clone https://github.com/okonech/ghcp-session-orchestrator.git
+cd ghcp-session-orchestrator
+npm install && npm run build
+
+# Optional: put `ghcp-mesh` globally on PATH
+npm link -w @ghcp-mesh/cli
+
+# 2. Authenticate to the Hub using your existing `gh` CLI login
+#    (mints a 1h Hub JWT + 30d auto-rotating refresh token in ~/.config/ghcp-mesh/credentials.json)
+node packages/cli/dist/index.js login \
+  --hub https://ghcp-mesh-hub.proudmoss-e19abee1.eastus2.azurecontainerapps.io \
+  --from-gh
+
+# 3. Install the standalone Copilot CLI extension (~/.copilot/extensions/ghcp-mesh/extension.mjs)
+node packages/cli/dist/index.js install
+```
+
+### 2. Start & Connect Copilot CLI Sessions
+Open each project repo on your VMs and launch Copilot CLI with extensions enabled:
+
+```bash
+# Enable experimental extensions per launch (or run `/settings experimental on` once inside Copilot CLI):
+copilot --experimental
+
+# Optional: explicitly pin a project topic or friendly name per session:
+GHCP_MESH_CHANNEL=magic-app GHCP_MESH_NAME=magic-api copilot --experimental
+```
+
+Inside each session, verify connection and coordinate:
+
+```text
+/mesh                       # Check connection, peer name, subscribed topics, and mute state
+/mesh name magic-api        # Set a human-friendly peer name for this session
+/mesh topics                # List your topics and all active Hub topics
+/mesh peers                 # List peers visible in your current topic(s)
+/mesh send magic-web "API schema pushed to feat/api"
+/mesh join shared-infra     # Opt into an additional shared topic to bridge groups
+/mesh leave shared-infra    # Leave a topic (re-isolates immediately)
+```
+
+> **Automatic topic isolation:** If `GHCP_MESH_CHANNEL` is unset, each session automatically uses its git repository slug (e.g., `okonech/magic-app`). Sessions in different repos/topics cannot see, message, claim tasks from, or collide on advisory locks with each other unless both explicitly join a shared topic.
+
+### 3. Open the Protected Web Dashboard
+Visit `https://ghcp-mesh-hub.proudmoss-e19abee1.eastus2.azurecontainerapps.io/` (only the empty shell is public). Print your current Bearer access token and paste it into the token box:
+
+```bash
+node -e "console.log(JSON.parse(require('fs').readFileSync(require('os').homedir() + '/.config/ghcp-mesh/credentials.json','utf8')).accessToken)"
+```
+
+### 4. CLI Inspection, Debugging & Recovery
+
+```bash
+# Quick health check (also wakes the Container App if scaled to zero; cold start ~1-2s)
+curl -fsS https://ghcp-mesh-hub.proudmoss-e19abee1.eastus2.azurecontainerapps.io/healthz
+
+# Inspect live Hub state from any terminal
+node packages/cli/dist/index.js status
+node packages/cli/dist/index.js channels
+node packages/cli/dist/index.js peers --channel magic-app
+node packages/cli/dist/index.js tasks --channel magic-app
+node packages/cli/dist/index.js locks --channel magic-app
+
+# Send a message from outside Copilot CLI (wakes an idle peer immediately)
+node packages/cli/dist/index.js send magic-api "Please rebase on main" --channel magic-app
+
+# Verify local auth & extension installation
+ls -la ~/.config/ghcp-mesh/ ~/.copilot/extensions/ghcp-mesh/
+```
+
+**Common issues & fixes:**
+- **`401 INVALID_TOKEN` / expired session / after Hub re-deploy:** Re-run `login --from-gh` (re-mints fresh credentials). Inside an active Copilot CLI session, then run `/mesh reconnect`.
+- **Extension didn't load in Copilot CLI:** Confirm `copilot --experimental` (or `/settings experimental on`) is active and `~/.copilot/extensions/ghcp-mesh/extension.mjs` exists.
+- **`403 CHANNEL_MISMATCH` when messaging a peer:** The sender and recipient do not share a topic. Run `/mesh topics` on both sessions, then `/mesh join <topic>` on the session that should opt in.
+- **Inspect live Azure Hub logs:**
+  ```bash
+  az containerapp logs show --name ghcp-mesh-hub --resource-group rg-ghcp-mesh --tail 100
+  ```
+- **Re-deploy Hub updates to Azure** (reuses `workoutacr`; pass `HUB_SIGNING_SECRET` if you want existing VM tokens to remain valid across redeploys):
+  ```bash
+  AZURE_RESOURCE_GROUP="rg-ghcp-mesh" \
+  AZURE_LOCATION="eastus2" \
+  AZURE_ACR_NAME="workoutacr" \
+  AZURE_ACR_RESOURCE_GROUP="workout-rg" \
+  AZURE_MIN_REPLICAS="0" \
+  HUB_AUTH_MODE="github-device" \
+  HUB_ALLOW_GH_TOKEN_EXCHANGE="true" \
+  HUB_ALLOWED_GITHUB_USER_IDS="36140593" \
+  HUB_ALLOWED_GITHUB_LOGINS="okonech" \
+  ./infra/azure/deploy.sh
+  ```
+
+---
+
 ## How It Works
 
 ```text
