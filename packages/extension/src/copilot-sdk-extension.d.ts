@@ -51,9 +51,23 @@ declare module "@microsoft/copilot-sdk/extension" {
     data?: Record<string, unknown>;
   }
 
+  export interface QueuePendingItem {
+    id: string;
+    messageId?: string;
+    kind: "message" | "command";
+    displayText: string;
+    source?: string;
+  }
+
   export interface JoinedSession {
     readonly sessionId: string;
     readonly workspacePath?: string;
+    readonly rpc?: {
+      queue?: {
+        pendingItems(): Promise<{ items: QueuePendingItem[]; steeringMessages: string[] }>;
+        removeAt(input: { id: string }): Promise<{ removed: boolean }>;
+      };
+    };
     send(options: MessageOptions | string): Promise<string>;
     on(eventType: string, handler: (event: SessionEvent) => void): () => void;
     on(handler: (event: SessionEvent) => void): () => void;

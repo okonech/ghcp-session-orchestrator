@@ -483,7 +483,7 @@ export interface MeshSseStreamOptions {
   initialAfterSeq?: number;
   onEvent: (event: HubPushEvent) => Promise<void> | void;
   onPeerMissing?: () => Promise<void>;
-  onConnected?: () => void;
+  onConnected?: (connection: { reconnected: boolean; planned: boolean }) => Promise<void> | void;
   onError?: (err: Error) => void;
 }
 
@@ -529,11 +529,14 @@ export class MeshSseStream {
 
   private async runLoop(): Promise<void> {
     let backoffMs = 500;
+    let hasConnected = false;
+    let previousPlanned = false;
 
     while (this.running) {
       const controller = new AbortController();
       this.abortController = controller;
       let plannedReconnect = false;
+      let response: Response | undefined;
 
       try {
         const res = await this.opts.client.openEventStream(
@@ -541,6 +544,7 @@ export class MeshSseStream {
           this.lastSeq,
           controller.signal,
         );
+        response = res;
 
         if (res.status === 404 && this.opts.onPeerMissing) {
           await this.opts.onPeerMissing();
@@ -553,7 +557,8 @@ export class MeshSseStream {
 
         this.connected = true;
         backoffMs = 500;
-        this.opts.onConnected?.();
+        await this.opts.onConnected?.({ reconnected: hasConnected, planned: previousPlanned });
+        hasConnected = true;
 
         plannedReconnect = await this.consumeBody(res.body, controller.signal);
       } catch (err) {
@@ -564,9 +569,13 @@ export class MeshSseStream {
       } finally {
         this.connected = false;
         this.abortController = null;
+        if (response?.body && !response.body.locked) {
+          await response.body.cancel().catch(() => {});
+        }
       }
 
       if (!this.running) break;
+      previousPlanned = plannedReconnect;
 
       if (plannedReconnect) {
         // Immediate clean rollover (e.g., Azure Container Apps 210s stream rotation).
@@ -596,7 +605,7 @@ export class MeshSseStream {
         buffer += decoder.decode(value, { stream: true });
 
         let boundary = findFrameBoundary(buffer);
-        while (boundary !== null) {
+        while (boundary !== null && this.running && !signal.aborted) {
           const rawFrame = buffer.slice(0, boundary.index);
           buffer = buffer.slice(boundary.index + boundary.len);
           const ev = parseSseFrame(rawFrame);
@@ -606,15 +615,16 @@ export class MeshSseStream {
               plannedReconnect = true;
             } else {
               if (ev.seq > this.lastSeq) {
+                await this.opts.onEvent(ev);
                 this.lastSeq = ev.seq;
               }
-              await this.opts.onEvent(ev);
             }
           }
           boundary = findFrameBoundary(buffer);
         }
       }
     } finally {
+      await reader.cancel().catch(() => {});
       reader.releaseLock();
     }
 

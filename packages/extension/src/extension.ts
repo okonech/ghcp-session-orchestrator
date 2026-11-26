@@ -1,11 +1,6 @@
 import * as os from "node:os";
 import {
   DEFAULT_HEARTBEAT_INTERVAL_MS,
-  formatPeerIdlePrompt,
-  formatPeerMessagePrompt,
-  formatTaskUnblockedPrompt,
-  previewText,
-  sanitizeAgentSource,
   type HubPushEvent,
   type PeerRecord,
   type PeerStatus,
@@ -20,6 +15,7 @@ import {
   resolveDefaultChannels,
   saveMeshCredentials,
 } from "./config.js";
+import { MeshQueueRecovery } from "./queue.js";
 
 function jsonResult(data: unknown) {
   return {
@@ -55,7 +51,8 @@ async function main(): Promise<void> {
   let currentStatus: PeerStatus = "idle";
   let muted = config?.autoWakeup === false;
   let shuttingDown = false;
-  const deliveredMessageIds = new Set<string>();
+  let queueRecovery: MeshQueueRecovery | null = null;
+  let registeredAfterSeq = 0;
 
   const requireClient = (): { client: MeshHubClient; sessionId: string } => {
     if (!client || !sessionRef) {
@@ -64,16 +61,6 @@ async function main(): Promise<void> {
       );
     }
     return { client, sessionId: sessionRef.sessionId };
-  };
-
-  const trackDelivered = (messageId: string): boolean => {
-    if (deliveredMessageIds.has(messageId)) return false;
-    deliveredMessageIds.add(messageId);
-    if (deliveredMessageIds.size > 1000) {
-      const oldest = deliveredMessageIds.values().next().value;
-      if (oldest) deliveredMessageIds.delete(oldest);
-    }
-    return true;
   };
 
   const registerCurrentPeer = async (
@@ -95,7 +82,7 @@ async function main(): Promise<void> {
       ? [...new Set([...currentPeer.channels, ...defaultTopics.channels])]
       : defaultTopics.channels;
 
-    const { peer } = await hubClient.registerPeer({
+    const { peer, latestSeq } = await hubClient.registerPeer({
       sessionId,
       name,
       host,
@@ -108,58 +95,14 @@ async function main(): Promise<void> {
       transport: "extension-sse",
       canPushWakeup: true,
     });
+    registeredAfterSeq = latestSeq;
     currentPeer = peer;
     return peer;
   };
 
   const handlePushEvent = async (event: HubPushEvent): Promise<void> => {
-    const session = sessionRef;
-    const hubClient = client;
-    if (!session || !hubClient || shuttingDown) return;
-
-    if (event.type === "message.created") {
-      const msg = event.message;
-      if (muted) {
-        await session.log(
-          `[mesh] muted incoming message ${msg.id} from ${msg.fromName} (still queued on hub; run /mesh unmute or mesh_read_inbox)`,
-          { level: "info", ephemeral: true },
-        );
-        return;
-      }
-      if (!trackDelivered(msg.id)) return;
-
-      const preview = previewText(msg.body, 110);
-      const runtimeMessageId = await session.send({
-        prompt: formatPeerMessagePrompt(msg),
-        displayPrompt: `[mesh:${msg.channel} ← ${msg.fromName} (${msg.mode})] ${preview}`,
-        source: sanitizeAgentSource(msg.fromName),
-        mode: msg.mode,
-      });
-
-      await hubClient.markDelivered(msg.id, session.sessionId, runtimeMessageId).catch(() => {});
-      return;
-    }
-
-    if (event.type === "peer.idle") {
-      if (muted) return;
-      await session.send({
-        prompt: formatPeerIdlePrompt(event.peer, event.previousStatus),
-        displayPrompt: `[mesh] peer ${event.peer.name} is now ${event.peer.status}`,
-        source: sanitizeAgentSource(event.peer.name),
-        mode: "enqueue",
-      });
-      return;
-    }
-
-    if (event.type === "task.unblocked") {
-      if (muted) return;
-      await session.send({
-        prompt: formatTaskUnblockedPrompt(event.task, event.completedDependencyId),
-        displayPrompt: `[mesh] task ${event.task.id} unblocked: ${event.task.title}`,
-        source: "agent-mesh-hub",
-        mode: "enqueue",
-      });
-    }
+    if (shuttingDown) return;
+    await queueRecovery?.handle(event);
   };
 
   const connectToHub = async (session: JoinedSession): Promise<void> => {
@@ -201,17 +144,26 @@ async function main(): Promise<void> {
     client = hubClient;
 
     const peer = await registerCurrentPeer(hubClient, session.sessionId);
+    const initialAfterSeq = registeredAfterSeq;
+    try {
+      await queueRecovery?.recover();
+    } catch (err) {
+      muted = true;
+      await session.log(`[ghcp-mesh] Queue recovery failed; wakeups paused, Hub inbox retained. ${err instanceof Error ? err.message : String(err)} Retry /mesh unmute.`, {
+        level: "warning", ephemeral: true,
+      });
+    }
 
     stream = new MeshSseStream({
       client: hubClient,
       sessionId: session.sessionId,
-      initialAfterSeq: 0,
+      initialAfterSeq,
       onEvent: (ev) => handlePushEvent(ev),
       onPeerMissing: async () => {
         await registerCurrentPeer(hubClient, session.sessionId);
       },
-      onConnected: () => {
-        // Silent on routine ACA 210s rollovers.
+      onConnected: async ({ reconnected, planned }) => {
+        if (reconnected && !planned && !muted) await queueRecovery?.recover();
       },
       onError: (err) => {
         void session.log(`[ghcp-mesh] SSE reconnect error: ${err.message}`, {
@@ -258,6 +210,16 @@ async function main(): Promise<void> {
     }
   };
 
+  const requireQueue = (): MeshQueueRecovery => {
+    if (!queueRecovery) throw new Error("Mesh runtime queue is not initialized.");
+    return queueRecovery;
+  };
+
+  const flushQueue = async () => {
+    muted = true;
+    return requireQueue().flush();
+  };
+
   const tools: ToolDefinition[] = [
     {
       name: "mesh_whoami",
@@ -273,6 +235,33 @@ async function main(): Promise<void> {
           status: currentStatus,
           peer: currentPeer,
         });
+      },
+    },
+    {
+      name: "mesh_queue_status",
+      description:
+        "Inspect this session's CLI mesh queue separately from Hub inbox state. Does not inspect another session or clear messages.",
+      parameters: { type: "object", properties: {} },
+      skipPermission: true,
+      handler: async () => {
+        try {
+          return jsonResult(await requireQueue().status());
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    },
+    {
+      name: "mesh_flush_queue",
+      description:
+        "Clear only identifiable mesh-owned pending CLI prompts in this session and pause automatic wakeups until /mesh unmute. Preserves Hub inbox records, human prompts, other agents, active work and schedules. Cannot clear unaddressable immediate steering messages.",
+      parameters: { type: "object", properties: {} },
+      handler: async () => {
+        try {
+          return jsonResult(await flushQueue());
+        } catch (err) {
+          return errorResult(err);
+        }
       },
     },
     {
@@ -505,6 +494,7 @@ async function main(): Promise<void> {
           channel: { type: "string" },
           status: { type: "string", enum: ["queued", "delivered", "acked", "pending"] },
           limit: { type: "number" },
+          after_seq: { type: "number", description: "Continue pagination after the last returned message seq." },
         },
       },
       skipPermission: true,
@@ -512,6 +502,7 @@ async function main(): Promise<void> {
         channel?: string;
         status?: "queued" | "delivered" | "acked" | "pending";
         limit?: number;
+        after_seq?: number;
       }) => {
         try {
           const { client: hub, sessionId } = requireClient();
@@ -519,6 +510,7 @@ async function main(): Promise<void> {
             channel: args.channel,
             status: args.status ?? "pending",
             limit: args.limit ?? 25,
+            afterSeq: args.after_seq,
           });
           return jsonResult(res);
         } catch (err) {
@@ -902,6 +894,8 @@ async function main(): Promise<void> {
               "  /mesh tasks [topic]           List tasks in your subscribed topic(s)",
               "  /mesh locks [topic]           List active advisory locks in your subscribed topic(s)",
               "  /mesh mute | unmute           Pause/resume automatic peer wakeups",
+              "  /mesh queue                   Compare local runtime queue and Hub inbox counts",
+              "  /mesh flush                   Clear mesh prompts, preserve inbox, pause wakeups",
               "  /mesh reconnect               Reconnect to the Hub",
             ].join("\n"),
             { level: "info", ephemeral: true },
@@ -973,11 +967,32 @@ async function main(): Promise<void> {
         }
         case "unmute": {
           muted = false;
+          try {
+            await requireQueue().recover();
+          } catch (err) {
+            muted = true;
+            throw err;
+          }
           await session.log("[ghcp-mesh] Incoming peer wakeups resumed.", {
             level: "info",
             ephemeral: true,
           });
-          if (stream) stream.reconnectNow();
+          return;
+        }
+        case "queue": {
+          const state = await requireQueue().status();
+          await session.log(
+            `[ghcp-mesh] Local runtime: ${state.runtimeMeshItems} mesh / ${state.runtimeTotalItems} total queued; ${state.runtimeSteeringMessages} unaddressable steering; ${state.unmatchedAgentItems} unmatched agent entries. Hub: ${state.hubQueued ?? "unknown"} queued + ${state.hubDelivered ?? "unknown"} delivered/unacked. Muted: ${state.muted}.${state.runtimeTotalItems === 0 && state.runtimeSteeringMessages === 0 ? " If the app still displays queued rows, its view may be stale or historical; this runtime reports no pending items." : ""}`,
+            { level: state.hubError ? "warning" : "info", ephemeral: true },
+          );
+          return;
+        }
+        case "flush": {
+          const result = await flushQueue();
+          await session.log(
+            `[ghcp-mesh] Removed ${result.removed} mesh runtime prompts; Hub records preserved (${result.hubPending ?? "unknown"} pending). Automatic wakeups paused; /mesh unmute resumes catch-up. Preserved ${result.unmatchedAgentItems} unmatched agent entries and ${result.runtimeSteeringMessages} unaddressable steering messages.${result.hubError ? ` Legacy mapping incomplete: ${result.hubError}` : ""}`,
+            { level: result.hubError ? "warning" : "info", ephemeral: true },
+          );
           return;
         }
         case "reconnect": {
@@ -1147,6 +1162,7 @@ async function main(): Promise<void> {
     },
   });
   sessionRef = session;
+  queueRecovery = new MeshQueueRecovery(session, () => requireClient().client, () => muted);
 
   const pushStatus = (nextStatus: PeerStatus) => {
     if (currentStatus === nextStatus) return;

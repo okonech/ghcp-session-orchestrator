@@ -252,6 +252,16 @@ For missing PONG, check that the receiver remains open, idle, and unmuted
 (`/mesh unmute`), then inspect inbox/delivery state. Do not redeploy Azure or
 reset credentials just because a peer is missing.
 
+For a queue that remains after the inbox was handled, use `/mesh queue` to
+compare **this session's local runtime queue** with its Hub inbox. `/mesh flush`
+removes identifiable mesh-only pending prompts and pauses wakeups without
+deleting Hub messages or interrupting attached jobs. `/mesh unmute` resumes
+with one catch-up notice. Reconnect also consolidates old mesh prompts; it
+does not clear human prompts or other agents. Mixed batches and unidentifiable
+legacy notices are preserved. See [queue recovery](../README.md#queue-recovery-without-restarting)
+for API limitations and the extension install/reload rollout. Do not restart
+the CLI solely to clear notifications when an attached runner must survive.
+
 ## 7. Copy-paste handoff for another Copilot session
 
 Give the receiving agent this repository guide and replace the project path

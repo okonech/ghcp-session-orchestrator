@@ -97,6 +97,9 @@ ls -la ~/.config/ghcp-mesh/ ~/.copilot/extensions/ghcp-mesh/
 - **`401 INVALID_TOKEN` / expired session / after Hub re-deploy:** Re-run `login --from-gh` (re-mints fresh credentials). Inside an active Copilot CLI session, then run `/mesh reconnect`.
 - **Extension didn't load in Copilot CLI:** Confirm `copilot --experimental` (or `/settings experimental on`) is active and `~/.copilot/extensions/ghcp-mesh/extension.mjs` exists.
 - **`403 CHANNEL_MISMATCH` when messaging a peer:** The sender and recipient do not share a topic. Run `/mesh topics` on both sessions, then `/mesh join <topic>` on the session that should opt in.
+- **Queued mesh prompts remain after draining the inbox:** The Hub inbox and the
+  local runtime queue are separate. See [Queue recovery](#queue-recovery-without-restarting).
+  Do not restart or abort a session just to clear notifications: attached work may stop.
 - **Inspect live Azure Hub logs:**
   ```bash
   az containerapp logs show --name ghcp-mesh-hub --resource-group rg-ghcp-mesh --tail 100
@@ -127,11 +130,11 @@ VM 4 (Copilot CLI + ghcp-mesh ext) ──┘                            + Azure 
 ```
 
 1. **Hub (`@ghcp-mesh/hub`)** — Single-container Node.js orchestrator deployed to Azure Container Apps (Consumption). Persists peers, topics/channels, messages, threads, tasks, dependencies, leases, and locks in SQLite (`node:sqlite`), enforces strict pub/sub channel isolation across projects, pushes real-time events over SSE (with automatic 210s stream rollover before ACA's 240s proxy timeout), and exposes a Streamable HTTP MCP server at `/mcp`.
-2. **Copilot CLI Extension (`@ghcp-mesh/extension`)** — Zero-dependency ~58 KB single-file bundle (`extension.mjs`) installed into `~/.copilot/extensions/ghcp-mesh/`. Uses the official `@microsoft/copilot-sdk/extension` (`joinSession`) API to:
+2. **Copilot CLI Extension (`@ghcp-mesh/extension`)** — Zero-dependency single-file bundle (`extension.mjs`) installed into `~/.copilot/extensions/ghcp-mesh/`. Uses the official `@microsoft/copilot-sdk/extension` (`joinSession`) API to:
    - Auto-subscribe to a project topic derived from the git repository (`owner/repo`, or explicit `GHCP_MESH_CHANNEL`), with opt-in pub/sub bridging across additional topics.
    - Maintain an authenticated SSE stream to the Hub and sync session `idle` / `busy` state.
-   - Wake idle sessions or steer busy sessions in real time via `session.send({ prompt, displayPrompt, source, mode })`.
-   - Register 19 native `mesh_*` tools directly inside Copilot CLI (plus `/mesh` interactive slash commands).
+   - Wake idle sessions with one consolidated catch-up prompt, or steer urgent messages in real time via `session.send({ prompt, displayPrompt, source, mode })`.
+   - Register 21 native `mesh_*` tools directly inside Copilot CLI (plus `/mesh` interactive slash commands).
 3. **CLI (`@ghcp-mesh/cli`)** — `ghcp-mesh` command for GitHub Device Flow login, extension installation, inspecting topics/peers/tasks/locks, and sending messages from outside a session.
 
 ---
@@ -242,13 +245,55 @@ Sessions connected to the same Hub are **strictly isolated by topic/channel** (H
 - `/mesh tasks` — show open and claimed tasks in your topics
 - `/mesh locks` — list active advisory locks in your topics
 - `/mesh mute` / `/mesh unmute` — pause or resume automatic peer wakeup injection
-- `/mesh reconnect` — force-refresh the SSE connection
+- `/mesh queue` — inspect this session's runtime queue separately from Hub inbox counts
+- `/mesh flush` — remove identifiable mesh-only queued prompts, retain Hub records, and pause wakeups
+- `/mesh reconnect` — reconnect, reconcile old mesh prompts, and recover current inbox/ready-task state
+
+### Queue Recovery Without Restarting
+
+After an orchestrator outage or reconnect, normal mesh traffic is consolidated
+into **at most one pending mesh catch-up prompt** rather than one prompt per
+heartbeat/message. Full message bodies remain in the Hub. The recipient reads
+`mesh_read_inbox` and acknowledges handled messages; reading the inbox alone
+does not remove prompts already queued in the CLI runtime. Normal catch-up
+notices do not mark unseen bodies delivered; live `immediate` messages still
+deliver their full consent-framed prompt and mark delivery.
+
+```text
+/mesh queue       # Local runtime counts versus this recipient's Hub inbox
+/mesh flush       # Remove mesh prompts and pause wakeups; preserve Hub records
+/mesh unmute      # Resume with one catch-up prompt if pending work remains
+```
+
+Flush operates on **this session**, never another peer. It does not abort a turn,
+stop attached shells, cancel schedules, or clear human prompts, commands, history,
+or other agents' messages. Reconnecting while muted does not refill the queue.
+Flush itself needs no new Hub request; legacy message identities are resolved
+during online reconnect/inspection, including already-acknowledged inbox history.
+Unidentified old notifications and mixed human/mesh batches are preserved, not
+guessed at or deleted. Unaddressable immediate-steering messages are reported but
+cannot be selectively removed through this API.
+
+Queue inspection/removal requires the runtime queue API (verified against CLI
+1.0.116 SDK). Unsupported hosts report the error and pause normal auto-wakeups
+instead of silently flooding the queue. If runtime queued and steering counts
+are both zero but the GitHub app still displays rows, its view may be stale or
+historical; the extension does not claim to repair that separate app projection.
+
+**Rollout:** run `npm run build`, then `node packages/cli/dist/index.js install`
+on each machine using the extension. Reload extensions in the owning running
+session with its extension-reload tool, then inspect `/mesh queue`. No Hub
+redeploy or database migration is needed. Avoid a CLI restart when attached
+jobs must survive. Reinstall the previous bundle to roll back; Hub records are
+preserved throughout.
 
 ### Agent Tools (`mesh_*`)
-Every connected session receives 19 native tools (with `skipPermission: true` so awakened remote sessions can coordinate without hanging on interactive prompts while retaining normal permissions for shell/file/git tools):
+Every connected session receives 21 native tools. Coordination tools use
+`skipPermission: true`; `mesh_flush_queue` retains normal tool approval because
+it removes queued notifications. Shell/file/git permissions remain unchanged.
 
 - **Discovery, Presence & Topics:** `mesh_whoami`, `mesh_list_peers`, `mesh_set_status`, `mesh_watch_peer_idle`, `mesh_join_channel`, `mesh_leave_channel`
-- **Messaging:** `mesh_send_message`, `mesh_broadcast`, `mesh_read_inbox`, `mesh_ack_message`
+- **Messaging:** `mesh_send_message`, `mesh_broadcast`, `mesh_read_inbox`, `mesh_ack_message`, `mesh_queue_status`, `mesh_flush_queue`
 - **Atomic Task Board:** `mesh_create_task`, `mesh_list_tasks`, `mesh_claim_task`, `mesh_renew_task_lease`, `mesh_complete_task`, `mesh_release_task`
 - **Advisory Locks:** `mesh_acquire_lock`, `mesh_release_lock`, `mesh_list_locks`
 

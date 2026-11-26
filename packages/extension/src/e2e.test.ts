@@ -1,5 +1,5 @@
 import * as assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, fork } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -57,6 +57,324 @@ function waitForCondition(check: () => boolean, timeoutMs = 4000): Promise<void>
     tick();
   });
 }
+
+interface QueueSnapshot {
+  items: { id: string; messageId?: string; kind: string; displayText: string; source?: string }[];
+  sent: { prompt: string; mode?: string }[];
+  logs: string[];
+  steeringMessages: string[];
+  interrupted: boolean;
+  toolResult?: { resultType: string; textResultForLlm: string };
+}
+
+async function queueFixture(
+  url: string,
+  home: string,
+  items: QueueSnapshot["items"] = [],
+  noQueue = false,
+) {
+  const child = fork(path.join(THIS_DIR, "extension.mjs"), [], {
+    execArgv: ["--import", path.join(THIS_DIR, "sdk-fixture.js")],
+    env: {
+      ...process.env,
+      GHCP_MESH_HOME: home,
+      GHCP_MESH_HUB_URL: url,
+      GHCP_MESH_TOKEN: "test-dev-secret-token",
+      GHCP_MESH_CHANNEL: "queue-test",
+      GHCP_MESH_TEST_QUEUE: JSON.stringify(items),
+      ...(noQueue ? { GHCP_MESH_TEST_NO_QUEUE: "1" } : {}),
+    },
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
+  });
+  let stderr = "";
+  child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+  let nextId = 0;
+  const call = (method: string, args?: string): Promise<QueueSnapshot> =>
+    new Promise((resolve, reject) => {
+      const id = ++nextId;
+      const timer = setTimeout(() => {
+        child.off("message", listener);
+        reject(new Error(`Fixture ${method} timed out: ${stderr}`));
+      }, 5000);
+      const listener = (result: QueueSnapshot & { id: number; error?: string }) => {
+        if (result.id !== id) return;
+        clearTimeout(timer);
+        child.off("message", listener);
+        if (result.error) reject(new Error(result.error));
+        else resolve(result);
+      };
+      child.on("message", listener);
+      child.send({ id, method, args });
+    });
+  const stop = async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    child.kill("SIGTERM");
+    await exited;
+  };
+  try {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const state = await call("snapshot");
+      if (state.logs.some((line) => line.includes("Connected as"))) return { call, stop };
+      if (state.logs.some((line) => line.includes("Startup connection failed"))) {
+        throw new Error(state.logs.join("\n"));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`Extension failed to connect: ${stderr}`);
+  } catch (err) {
+    await stop();
+    throw err;
+  }
+}
+
+describe("mesh queue recovery", () => {
+  it("does not mistake a preserved legacy task notice for an inbox catch-up", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ghcp-mesh-legacy-task-"));
+    const hub = createHubServer(makeTestConfig(dir));
+    const { url } = await hub.start();
+    const client = new MeshHubClient(url, { accessToken: "test-dev-secret-token" });
+    let fixture: Awaited<ReturnType<typeof queueFixture>> | undefined;
+    try {
+      await client.registerPeer({ sessionId: "queue-sender", name: "sender", host: "vm", channel: "queue-test" });
+      await client.registerPeer({ sessionId: "queue-receiver", name: "receiver", host: "vm", channel: "queue-test" });
+      await client.sendMessage({ fromSessionId: "queue-sender", to: "queue-receiver", body: "New inbox work" });
+      const mixed: QueueSnapshot["items"] = [
+        { id: "batch", messageId: "human-batched", kind: "message", displayText: "Keep this human prompt" },
+        { id: "batch", messageId: "task-batched", kind: "message", displayText: "[mesh] task old-task unblocked", source: "agent-mesh-hub" },
+      ];
+      fixture = await queueFixture(url, path.join(dir, "config"), mixed);
+      let state = await fixture.call("snapshot");
+      assert.equal(state.items.length, 3, "a preserved legacy task notice must not suppress a new inbox catch-up");
+      assert.deepEqual(state.items.slice(0, 2), mixed);
+      assert.match(state.sent.at(-1)!.prompt, /mesh_read_inbox/);
+      await client.sendMessage({ fromSessionId: "queue-sender", to: "queue-receiver", body: "More inbox work" });
+      state = await fixture.call("slash", "reconnect");
+      assert.equal(state.items.length, 3, "the actual catch-up must still coalesce subsequent activity");
+    } finally {
+      await fixture?.stop();
+      await hub.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("flushes 29 retained legacy prompts with an empty Hub inbox without removing unrelated work", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ghcp-mesh-queue-"));
+    const hub = createHubServer(makeTestConfig(dir, { pairRateLimitPerMinute: 1000 }));
+    const { url } = await hub.start();
+    const client = new MeshHubClient(url, { accessToken: "test-dev-secret-token" });
+    let fixture: Awaited<ReturnType<typeof queueFixture>> | undefined;
+    try {
+      await client.registerPeer({ sessionId: "queue-sender", name: "sender", host: "vm", channel: "queue-test" });
+      await client.registerPeer({ sessionId: "queue-receiver", name: "receiver", host: "vm", channel: "queue-test" });
+      let archiveThroughSeq = 0;
+      for (let index = 0; index < 201; index++) {
+        const { message } = await client.sendMessage({
+          fromSessionId: "queue-sender", to: "receiver", body: `Already handled ${index}`,
+        });
+        await client.ackMessage(message.id, "queue-receiver");
+        archiveThroughSeq = message.seq;
+      }
+      const unrelated: QueueSnapshot["items"] = [
+        { id: "human", kind: "message", displayText: "Keep running" },
+        { id: "command", kind: "command", displayText: "/model another" },
+        { id: "other-agent", kind: "message", displayText: "Other agent work", source: "agent-other" },
+        { id: "mixed-batch", messageId: "human-batched", kind: "message", displayText: "Human in a batch" },
+        { id: "mixed-batch", messageId: "mesh-batched", kind: "message", displayText: "[mesh] Catch-up", source: "agent-ghcp-mesh" },
+      ];
+      const legacy: QueueSnapshot["items"] = [];
+      for (let index = 0; index < 29; index++) {
+        const { message } = await client.sendMessage({
+          fromSessionId: "queue-sender", to: "receiver", body: `Heartbeat ${index}`,
+        });
+        await client.markDelivered(message.id, "queue-receiver", `legacy-${index}`);
+        await client.ackMessage(message.id, "queue-receiver");
+        legacy.push({
+          id: `legacy-queue-${index}`, messageId: `legacy-${index}`, kind: "message",
+          displayText: "[mesh:queue-test sender (enqueue)] Heartbeat", source: "agent-sender",
+        });
+      }
+      assert.equal((await client.readInbox("queue-receiver", { status: "pending" })).messages.length, 0);
+      fixture = await queueFixture(url, path.join(dir, "config"), [...unrelated, ...legacy]);
+      const state = await fixture.call("slash", "flush");
+      assert.deepEqual(state.items, unrelated, "mesh flush must remove retained runtime prompts even when Hub pending is empty");
+      assert.ok(state.logs.some((line) => /wakeups.*paused|muted/i.test(line)));
+      assert.equal(state.interrupted, false);
+      const history = await client.readInbox("queue-receiver", { status: "acked", afterSeq: archiveThroughSeq });
+      assert.equal(history.messages.length, 29);
+      assert.ok(history.messages.every((message) => message.status === "acked"));
+    } finally {
+      await fixture?.stop();
+      await hub.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("coalesces a busy 29-message burst and preserves the inbox through flush, reconnect and unmute", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ghcp-mesh-burst-"));
+    const hub = createHubServer(makeTestConfig(dir, { pairRateLimitPerMinute: 100 }));
+    const { url } = await hub.start();
+    const client = new MeshHubClient(url, { accessToken: "test-dev-secret-token" });
+    let fixture: Awaited<ReturnType<typeof queueFixture>> | undefined;
+    try {
+      fixture = await queueFixture(url, path.join(dir, "config"));
+      await client.registerPeer({ sessionId: "queue-sender", name: "sender", host: "vm", channel: "queue-test" });
+      await fixture.call("event", "assistant.turn_start");
+      for (let index = 0; index < 29; index++) {
+        await client.sendMessage({
+          fromSessionId: "queue-sender", to: "queue-receiver", body: `Progress ${index}`,
+        });
+      }
+      // Reconnect waits for in-flight handlers and reconciles the entire durable backlog.
+      let state = await fixture.call("slash", "reconnect");
+      state = await fixture.call("snapshot");
+      assert.equal(state.items.length, 1, "busy mesh burst must leave only one catch-up prompt");
+      assert.match(state.sent.at(-1)!.prompt, /mesh_read_inbox/);
+      const before = await client.readInbox("queue-receiver", { status: "pending" });
+      assert.equal(before.messages.length, 29);
+      state = await fixture.call("slash", "flush");
+      assert.equal(state.items.length, 0);
+      state = await fixture.call("slash", "reconnect");
+      assert.equal(state.items.length, 0, "reconnecting after flush must not refill the queue while muted");
+      assert.deepEqual((await client.readInbox("queue-receiver", { status: "pending" })).messages, before.messages);
+      state = await fixture.call("slash", "unmute");
+      assert.equal(state.items.length, 1, "unmute must recover messages skipped while muted");
+      const urgent = await client.sendMessage({
+        fromSessionId: "queue-sender", to: "queue-receiver", body: "Urgent correction", mode: "immediate",
+      });
+      for (let attempt = 0; attempt < 100; attempt++) {
+        state = await fixture.call("snapshot");
+        if (state.steeringMessages.length > 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      assert.equal(state.steeringMessages.length, 1);
+      assert.equal(state.items.length, 1);
+      assert.equal(state.interrupted, false);
+      assert.equal((await client.readInbox("queue-receiver", { status: "delivered" })).messages.at(-1)?.id, urgent.message.id);
+      state = await fixture.call("slash", "queue");
+      assert.ok(state.logs.some((line) => /runtime/i.test(line) && /hub/i.test(line)));
+    } finally {
+      await fixture?.stop();
+      await hub.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reports unsupported runtime APIs without discarding the Hub backlog or claiming a flush", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ghcp-mesh-no-queue-"));
+    const hub = createHubServer(makeTestConfig(dir));
+    const { url } = await hub.start();
+    const client = new MeshHubClient(url, { accessToken: "test-dev-secret-token" });
+    let fixture: Awaited<ReturnType<typeof queueFixture>> | undefined;
+    try {
+      fixture = await queueFixture(url, path.join(dir, "config"), [], true);
+      await client.registerPeer({ sessionId: "queue-sender", name: "sender", host: "vm", channel: "queue-test" });
+      await client.sendMessage({ fromSessionId: "queue-sender", to: "queue-receiver", body: "Retain this" });
+      const state = await fixture.call("tool", "mesh_flush_queue");
+      assert.equal(state.toolResult?.resultType, "failure");
+      assert.match(state.toolResult!.textResultForLlm, /queue API unavailable/);
+      assert.equal(state.sent.length, 0);
+      assert.equal((await client.readInbox("queue-receiver", { status: "queued" })).messages.length, 1);
+    } finally {
+      await fixture?.stop();
+      await hub.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("surfaces removal and send failures, preserves messages, and allows a safe retry", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ghcp-mesh-queue-errors-"));
+    const hub = createHubServer(makeTestConfig(dir));
+    const { url } = await hub.start();
+    const client = new MeshHubClient(url, { accessToken: "test-dev-secret-token" });
+    let fixture: Awaited<ReturnType<typeof queueFixture>> | undefined;
+    let hubStopped = false;
+    try {
+      fixture = await queueFixture(url, path.join(dir, "config"));
+      await client.registerPeer({ sessionId: "queue-sender", name: "sender", host: "vm", channel: "queue-test" });
+      await client.sendMessage({ fromSessionId: "queue-sender", to: "queue-receiver", body: "Keep through errors" });
+      await fixture.call("slash", "reconnect");
+      await fixture.call("remove-failure");
+      let state = await fixture.call("tool", "mesh_flush_queue");
+      assert.equal(state.toolResult?.resultType, "failure");
+      assert.match(state.toolResult!.textResultForLlm, /failed after 0 removals/);
+      assert.equal(state.items.length, 1);
+      state = await fixture.call("tool", "mesh_queue_status");
+      const status = JSON.parse(state.toolResult!.textResultForLlm) as { muted: boolean; hubPending: number; runtimeMeshItems: number };
+      assert.equal(status.muted, true);
+      assert.equal(status.hubPending, 1);
+      assert.equal(status.runtimeMeshItems, 1);
+      await fixture.call("clear-failures");
+      state = await fixture.call("tool", "mesh_flush_queue");
+      assert.equal(state.items.length, 0);
+      await fixture.call("send-failure");
+      state = await fixture.call("slash", "unmute");
+      assert.equal(state.items.length, 0);
+      assert.match(state.logs.at(-1)!, /fixture send failure/);
+      await fixture.call("clear-failures");
+      state = await fixture.call("slash", "unmute");
+      assert.equal(state.items.length, 1);
+      assert.equal(state.interrupted, false);
+      assert.equal((await client.readInbox("queue-receiver", { status: "queued" })).messages.length, 1);
+      await hub.stop();
+      hubStopped = true;
+      state = await fixture.call("tool", "mesh_flush_queue");
+      assert.equal(state.toolResult?.resultType, "success", "local queue flush must not require the Hub to be online");
+      assert.equal(state.items.length, 0);
+    } finally {
+      await fixture?.stop();
+      if (!hubStopped) await hub.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+it("retries failed event handlers without consuming their SSE cursor", async () => {
+  const requests: number[] = [];
+  let attempts = 0;
+  const event: HubPushEvent = {
+    seq: 5, type: "task.unblocked", targetSessionId: "receiver", createdAt: new Date().toISOString(),
+    completedDependencyId: "dependency",
+    task: {
+      id: "task", channel: "queue-test", title: "Ready task", description: "", status: "open",
+      priority: 1, dependsOn: [], unmetDependencies: [], labels: [], branch: null,
+      ownerSessionId: null, ownerName: null, leaseExpiresAt: null, progressNote: null,
+      resultSummary: null, commitSha: null, prUrl: null, createdBySessionId: null,
+      createdByName: null, createdAt: "", updatedAt: "", completedAt: null,
+    },
+  };
+  const fetchFn: typeof fetch = async (input, init) => {
+    const after = Number(new URL(String(input)).searchParams.get("after_seq"));
+    requests.push(after);
+    return new Response(new ReadableStream({
+      start(controller) {
+        if (after < 5) controller.enqueue(new TextEncoder().encode(
+          `data: ${JSON.stringify(event)}\n\ndata: ${JSON.stringify(event)}\n\n`,
+        ));
+        if (requests.length === 1) controller.close();
+        else init?.signal?.addEventListener("abort", () => {
+          controller.error(new DOMException("Aborted", "AbortError"));
+        }, { once: true });
+      },
+    }));
+  };
+  const stream = new MeshSseStream({
+    client: new MeshHubClient("http://fixture", { accessToken: "fixture" }, fetchFn),
+    sessionId: "receiver",
+    onEvent: () => {
+      attempts++;
+      if (attempts === 1) throw new Error("fixture handler failure");
+    },
+  });
+  try {
+    stream.start();
+    await waitForCondition(() => requests.length >= 2);
+    assert.equal(requests[1], 0, "failed handler must be replayed, not skipped by the reconnect cursor");
+    assert.equal(attempts, 2);
+  } finally {
+    await stream.stop();
+  }
+});
 
 describe("Hub + Extension end-to-end SSE push, ACA rollover, token refresh, and MCP", () => {
   it("pushes inter-session messages in real time and survives planned SSE rotation without drops", async () => {
