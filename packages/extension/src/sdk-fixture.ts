@@ -30,7 +30,7 @@ export async function joinSession(options: JoinSessionOptions = {}) {
   let interrupted = false;
 
   const session = {
-    sessionId: "queue-receiver",
+    sessionId: process.env.GHCP_MESH_TEST_SESSION_ID || "queue-receiver",
     send: async (message: MessageOptions) => {
       if (sendFailure) throw new Error("fixture send failure");
       sent.push(message);

@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { createHubServer, type HubConfig } from "@ghcp-mesh/hub";
 import type { HubPushEvent } from "@ghcp-mesh/shared";
 import { MeshHubClient, MeshSseStream } from "./client.js";
+import { saveMeshClientConfig, saveMeshCredentials } from "./config.js";
 
 const execFileAsync = promisify(execFile);
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -72,18 +73,26 @@ async function queueFixture(
   home: string,
   items: QueueSnapshot["items"] = [],
   noQueue = false,
+  opts: { sessionId?: string; peerName?: string; useDiskCreds?: boolean } = {},
 ) {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    GHCP_MESH_HOME: home,
+    GHCP_MESH_HUB_URL: url,
+    GHCP_MESH_CHANNEL: "queue-test",
+    GHCP_MESH_TEST_QUEUE: JSON.stringify(items),
+    ...(noQueue ? { GHCP_MESH_TEST_NO_QUEUE: "1" } : {}),
+    ...(opts.sessionId ? { GHCP_MESH_TEST_SESSION_ID: opts.sessionId } : {}),
+    ...(opts.peerName ? { GHCP_MESH_PEER_NAME: opts.peerName } : {}),
+  };
+  if (opts.useDiskCreds) {
+    delete env.GHCP_MESH_TOKEN;
+  } else {
+    env.GHCP_MESH_TOKEN = "test-dev-secret-token";
+  }
   const child = fork(path.join(THIS_DIR, "extension.mjs"), [], {
     execArgv: ["--import", path.join(THIS_DIR, "sdk-fixture.js")],
-    env: {
-      ...process.env,
-      GHCP_MESH_HOME: home,
-      GHCP_MESH_HUB_URL: url,
-      GHCP_MESH_TOKEN: "test-dev-secret-token",
-      GHCP_MESH_CHANNEL: "queue-test",
-      GHCP_MESH_TEST_QUEUE: JSON.stringify(items),
-      ...(noQueue ? { GHCP_MESH_TEST_NO_QUEUE: "1" } : {}),
-    },
+    env,
     stdio: ["ignore", "pipe", "pipe", "ipc"],
   });
   let stderr = "";
@@ -866,6 +875,88 @@ describe("Hub + Extension end-to-end SSE push, ACA rollover, token refresh, and 
       assert.match(logout.stdout, /Removed .*credentials\.json/);
       assert.ok(!fs.existsSync(path.join(meshHome, "credentials.json")));
     } finally {
+      await hub.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("multi-session shared credentials refresh", () => {
+  it("keeps 3 concurrent extension processes connected across single-use refresh token rotations on the same machine", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ghcp-mesh-shared-creds-"));
+    const meshHome = path.join(dir, "mesh-home");
+    const hub = createHubServer(
+      makeTestConfig(dir, {
+        accessTokenTtlSeconds: 122,
+        sseMaxDurationMs: 2600,
+      }),
+    );
+    const { url } = await hub.start();
+    const fixtures: Array<Awaited<ReturnType<typeof queueFixture>>> = [];
+    try {
+      const minted = hub.auth.mintTokensForUser({
+        githubUserId: 1,
+        login: "dev-user",
+        deviceName: "torrent",
+      });
+      const env = { GHCP_MESH_HOME: meshHome };
+      saveMeshClientConfig({ hubUrl: url, channel: "shared-host" }, env);
+      saveMeshCredentials(
+        {
+          hubUrl: url,
+          accessToken: minted.accessToken,
+          expiresAt: minted.expiresAt,
+          refreshToken: minted.refreshToken,
+          githubUserId: minted.user.githubUserId,
+          login: minted.user.login,
+          deviceId: minted.deviceId,
+          deviceName: minted.deviceName,
+        },
+        env,
+      );
+
+      // Launch 3 concurrent bundled extension processes sharing the exact same credentials.json
+      const settled = await Promise.allSettled([
+        queueFixture(url, meshHome, [], false, { sessionId: "host-a", peerName: "peer-a", useDiskCreds: true }),
+        queueFixture(url, meshHome, [], false, { sessionId: "host-b", peerName: "peer-b", useDiskCreds: true }),
+        queueFixture(url, meshHome, [], false, { sessionId: "host-c", peerName: "peer-c", useDiskCreds: true }),
+      ]);
+      for (const entry of settled) {
+        if (entry.status === "fulfilled") fixtures.push(entry.value);
+      }
+      const rejected = settled.find((entry): entry is PromiseRejectedResult => entry.status === "rejected");
+      if (rejected) throw rejected.reason;
+      const [extA, extB, extC] = fixtures;
+
+      // Wait until AT1 enters the 120s refresh window (>2s) and SSE rolls over (2.6s).
+      await new Promise((r) => setTimeout(r, 3100));
+
+      // Staggered refresh: extA rotates first, then extB and extC must adopt/sync without INVALID_REFRESH_TOKEN.
+      const resA = await extA!.call("tool", "mesh_list_peers");
+      const [resB, resC] = await Promise.all([
+        extB!.call("tool", "mesh_list_peers"),
+        extC!.call("tool", "mesh_list_peers"),
+      ]);
+      const results = [resA, resB, resC];
+
+      for (const state of results) {
+        assert.equal(
+          state.toolResult?.resultType,
+          "success",
+          `expected peer call to succeed after shared refresh, got: ${state.toolResult?.textResultForLlm}`,
+        );
+        const parsed = JSON.parse(state.toolResult!.textResultForLlm) as { peers: Array<{ name: string }> };
+        assert.deepEqual(
+          parsed.peers.map((p) => p.name).sort(),
+          ["peer-a", "peer-b", "peer-c"],
+        );
+        assert.ok(
+          !state.logs.some((line) => /Refresh token is invalid|INVALID_REFRESH_TOKEN/i.test(line)),
+          `expected no INVALID_REFRESH_TOKEN errors in logs, saw: ${state.logs.join(" | ")}`,
+        );
+      }
+    } finally {
+      await Promise.all(fixtures.map((f) => f.stop()));
       await hub.stop();
       fs.rmSync(dir, { recursive: true, force: true });
     }

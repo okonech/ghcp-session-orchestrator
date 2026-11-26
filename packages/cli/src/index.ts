@@ -8,12 +8,14 @@ import { fileURLToPath } from "node:url";
 import {
   MeshClientError,
   MeshHubClient,
+  createFileTokenProvider,
   getMeshConfigPath,
   getMeshCredentialsPath,
   loadMeshClientConfig,
   loadMeshCredentials,
   saveMeshClientConfig,
   saveMeshCredentials,
+  withCredentialsLock,
 } from "@ghcp-mesh/extension";
 import type {
   AuthTokenResponse,
@@ -75,25 +77,18 @@ function buildClient(env: NodeJS.ProcessEnv = process.env): MeshHubClient {
       "Not logged in. Run `ghcp-mesh login --hub https://<your-hub-url>` first.",
     );
   }
+  const useEnvToken = Boolean(env.GHCP_MESH_TOKEN?.trim());
+  const credsHubUrl = (creds.hubUrl || "").replace(/\/+$/, "");
+  if (!useEnvToken && credsHubUrl && credsHubUrl !== cfg.hubUrl) {
+    throw new Error(
+      `Stored credentials belong to ${credsHubUrl}, not ${cfg.hubUrl}. Run \`ghcp-mesh login --hub ${cfg.hubUrl}\` first.`,
+    );
+  }
   return new MeshHubClient(cfg.hubUrl, {
     accessToken: creds.accessToken,
     expiresAt: creds.expiresAt,
-    refreshToken: creds.refreshToken,
-    onTokensRefreshed: (tokens) => {
-      saveMeshCredentials(
-        {
-          hubUrl: cfg.hubUrl,
-          accessToken: tokens.accessToken,
-          expiresAt: tokens.expiresAt,
-          refreshToken: tokens.refreshToken,
-          githubUserId: tokens.user.githubUserId,
-          login: tokens.user.login,
-          deviceId: tokens.deviceId,
-          deviceName: tokens.deviceName,
-        },
-        env,
-      );
-    },
+    refreshToken: useEnvToken ? undefined : creds.refreshToken,
+    ...(useEnvToken ? {} : { tokenProvider: createFileTokenProvider(cfg.hubUrl, env) }),
   });
 }
 
@@ -256,18 +251,20 @@ async function cmdLogin(flags: Record<string, string | boolean>): Promise<void> 
     };
   }
 
-  saveMeshClientConfig(
-    {
-      hubUrl,
-      ...(peerName ? { peerName } : {}),
-      ...(role ? { role } : {}),
-      ...(channel ? { channel } : {}),
-      ...(existing?.channels ? { channels: existing.channels } : {}),
-      autoWakeup: true,
-    },
-    process.env,
-  );
-  saveMeshCredentials({ hubUrl, ...savedCreds }, process.env);
+  await withCredentialsLock(() => {
+    saveMeshClientConfig(
+      {
+        hubUrl,
+        ...(peerName ? { peerName } : {}),
+        ...(role ? { role } : {}),
+        ...(channel ? { channel } : {}),
+        ...(existing?.channels ? { channels: existing.channels } : {}),
+        autoWakeup: true,
+      },
+      process.env,
+    );
+    saveMeshCredentials({ hubUrl, ...savedCreds }, process.env);
+  }, process.env);
 
   console.log(`Logged in as @${savedCreds.login} (id=${savedCreds.githubUserId}) on ${hubUrl}`);
   console.log(`Config saved to:      ${getMeshConfigPath(process.env)}`);
@@ -275,17 +272,32 @@ async function cmdLogin(flags: Record<string, string | boolean>): Promise<void> 
 }
 
 async function cmdLogout(): Promise<void> {
-  const creds = loadMeshCredentials(process.env);
-  if (creds?.hubUrl && creds.refreshToken) {
-    await fetch(`${creds.hubUrl}/auth/token/revoke`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ refreshToken: creds.refreshToken }),
-    }).catch(() => {});
-  }
   const credPath = getMeshCredentialsPath(process.env);
-  if (fs.existsSync(credPath)) {
+  if (!fs.existsSync(credPath)) {
+    console.log("Already logged out.");
+    return;
+  }
+  const removed = await withCredentialsLock(async (stillOwnsLock) => {
+    if (!fs.existsSync(credPath)) return false;
+    const creds = loadMeshCredentials({ ...process.env, GHCP_MESH_TOKEN: "" });
+    if (creds?.hubUrl && creds.refreshToken) {
+      await fetch(`${creds.hubUrl}/auth/token/revoke`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refreshToken: creds.refreshToken }),
+        signal: AbortSignal.timeout(5_000),
+      }).catch(() => {});
+    }
+    if (!stillOwnsLock()) {
+      throw new Error(
+        "Lost credentials lock ownership during logout (credentials may have been updated concurrently). Re-run `ghcp-mesh logout`.",
+      );
+    }
+    if (!fs.existsSync(credPath)) return false;
     fs.unlinkSync(credPath);
+    return true;
+  }, process.env);
+  if (removed) {
     console.log(`Removed ${credPath}`);
   } else {
     console.log("Already logged out.");

@@ -84,7 +84,9 @@ node packages/cli/dist/index.js login \
 The CLI stores hub access/refresh tokens in
 `~/.config/ghcp-mesh/credentials.json` with mode `0600`, and configuration in
 `~/.config/ghcp-mesh/config.json`. `GHCP_MESH_HOME` or `XDG_CONFIG_HOME` can change
-these paths. Tokens refresh automatically; re-login if authentication fails.
+these paths. Tokens refresh automatically and coordinate across multiple Copilot
+CLI sessions on the same machine via `credentials.json.lock`; re-login only if
+your device was revoked or logged out.
 
 Do not print tokens into Copilot output, logs, chat, commits, or this guide.
 An existing configuration pointing at a different hub should not be silently

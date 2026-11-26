@@ -8,12 +8,12 @@ import {
 import { joinSession, type JoinedSession, type ToolDefinition } from "@microsoft/copilot-sdk/extension";
 import { MeshClientError, MeshHubClient, MeshSseStream } from "./client.js";
 import {
+  createFileTokenProvider,
   deriveDefaultPeerName,
   detectGitWorkspace,
   loadMeshClientConfig,
   loadMeshCredentials,
   resolveDefaultChannels,
-  saveMeshCredentials,
 } from "./config.js";
 import { MeshQueueRecovery } from "./queue.js";
 
@@ -116,6 +116,16 @@ async function main(): Promise<void> {
       return;
     }
 
+    const useEnvToken = Boolean(process.env.GHCP_MESH_TOKEN?.trim());
+    const credsHubUrl = (activeCreds.hubUrl || "").replace(/\/+$/, "");
+    if (!useEnvToken && credsHubUrl && credsHubUrl !== activeConfig.hubUrl) {
+      await session.log(
+        `[ghcp-mesh] Stored credentials belong to ${credsHubUrl}, not ${activeConfig.hubUrl}. Run \`ghcp-mesh login --hub ${activeConfig.hubUrl}\`.`,
+        { level: "warning", ephemeral: true },
+      );
+      return;
+    }
+
     if (stream) {
       await stream.stop();
       stream = null;
@@ -124,22 +134,10 @@ async function main(): Promise<void> {
     const hubClient = new MeshHubClient(activeConfig.hubUrl, {
       accessToken: activeCreds.accessToken,
       expiresAt: activeCreds.expiresAt,
-      refreshToken: activeCreds.refreshToken,
-      onTokensRefreshed: (tokens) => {
-        saveMeshCredentials(
-          {
-            hubUrl: activeConfig.hubUrl,
-            accessToken: tokens.accessToken,
-            expiresAt: tokens.expiresAt,
-            refreshToken: tokens.refreshToken,
-            githubUserId: tokens.user.githubUserId,
-            login: tokens.user.login,
-            deviceId: tokens.deviceId,
-            deviceName: tokens.deviceName,
-          },
-          process.env,
-        );
-      },
+      refreshToken: useEnvToken ? undefined : activeCreds.refreshToken,
+      ...(useEnvToken
+        ? {}
+        : { tokenProvider: createFileTokenProvider(activeConfig.hubUrl, process.env) }),
     });
     client = hubClient;
 

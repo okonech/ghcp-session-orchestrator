@@ -11,11 +11,31 @@ import type {
   TaskStatus,
 } from "@ghcp-mesh/shared";
 
+export interface MeshTokenSnapshot {
+  accessToken: string;
+  expiresAt?: string;
+  refreshToken?: string;
+}
+
+export interface MeshTokenProvider {
+  load: () => MeshTokenSnapshot | null;
+  save: (tokens: AuthTokenResponse) => void;
+  withRefreshLock: <T>(fn: () => Promise<T>) => Promise<T>;
+}
+
 export interface MeshTokenState {
   accessToken: string;
   expiresAt?: string;
   refreshToken?: string;
   onTokensRefreshed?: (tokens: AuthTokenResponse) => void;
+  tokenProvider?: MeshTokenProvider;
+  refreshWindowMs?: number;
+}
+
+function parseExpiresAt(expiresAt?: string): number | null {
+  if (!expiresAt) return null;
+  const ms = Date.parse(expiresAt);
+  return Number.isFinite(ms) ? ms : null;
 }
 
 export class MeshClientError extends Error {
@@ -36,6 +56,8 @@ export class MeshHubClient {
   private accessTokenExpiresAtMs: number | null;
   private refreshToken: string | null;
   private onTokensRefreshed?: (tokens: AuthTokenResponse) => void;
+  private readonly tokenProvider?: MeshTokenProvider;
+  private readonly refreshWindowMs: number;
   private refreshInFlight: Promise<string> | null = null;
   private readonly fetchFn: typeof fetch;
 
@@ -46,40 +68,73 @@ export class MeshHubClient {
   ) {
     this.hubUrl = hubUrl.replace(/\/+$/, "");
     this.accessToken = tokens.accessToken;
-    this.accessTokenExpiresAtMs = tokens.expiresAt ? Date.parse(tokens.expiresAt) : null;
+    this.accessTokenExpiresAtMs = parseExpiresAt(tokens.expiresAt);
     this.refreshToken = tokens.refreshToken || null;
     this.onTokensRefreshed = tokens.onTokensRefreshed;
+    this.tokenProvider = tokens.tokenProvider;
+    this.refreshWindowMs = tokens.refreshWindowMs ?? 120_000;
     this.fetchFn = fetchFn;
   }
 
-  async ensureValidAccessToken(forceRefresh = false): Promise<string> {
-    const needsRefresh =
-      forceRefresh ||
-      (this.accessTokenExpiresAtMs !== null &&
-        Number.isFinite(this.accessTokenExpiresAtMs) &&
-        this.accessTokenExpiresAtMs - Date.now() < 120_000);
+  private isFresh(
+    accessToken: string,
+    expiresAtMs: number | null,
+    rejectedAccessToken?: string,
+    requireFiniteExpiry = false,
+  ): boolean {
+    if (!accessToken) return false;
+    if (rejectedAccessToken && accessToken === rejectedAccessToken) return false;
+    if (expiresAtMs === null) return !requireFiniteExpiry;
+    return expiresAtMs - Date.now() >= this.refreshWindowMs;
+  }
 
-    if (!needsRefresh || !this.refreshToken) {
+  private adoptSnapshot(snapshot: MeshTokenSnapshot, expiresAtMs: number | null): void {
+    this.accessToken = snapshot.accessToken;
+    this.accessTokenExpiresAtMs = expiresAtMs;
+    this.refreshToken = snapshot.refreshToken || null;
+  }
+
+  async ensureValidAccessToken(
+    forceRefresh = false,
+    rejectedAccessToken?: string,
+  ): Promise<string> {
+    const effectiveRejected =
+      rejectedAccessToken ?? (forceRefresh && this.accessToken ? this.accessToken : undefined);
+    if (
+      !forceRefresh &&
+      this.isFresh(this.accessToken, this.accessTokenExpiresAtMs, effectiveRejected)
+    ) {
       return this.accessToken;
     }
 
-    if (!this.refreshInFlight) {
-      this.refreshInFlight = this.performRefresh().finally(() => {
-        this.refreshInFlight = null;
-      });
+    if (!this.refreshToken && !this.tokenProvider) {
+      return this.accessToken;
     }
-    return this.refreshInFlight;
+
+    while (this.refreshInFlight) {
+      const token = await this.refreshInFlight;
+      if (!effectiveRejected || token !== effectiveRejected) {
+        return token;
+      }
+    }
+
+    const promise = this.performRefresh(effectiveRejected).finally(() => {
+      if (this.refreshInFlight === promise) {
+        this.refreshInFlight = null;
+      }
+    });
+    this.refreshInFlight = promise;
+    return promise;
   }
 
-  private async performRefresh(): Promise<string> {
-    if (!this.refreshToken) return this.accessToken;
+  private async executeRefreshRequest(refreshToken: string): Promise<string> {
     const res = await this.fetchFn(`${this.hubUrl}/auth/token/refresh`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ refreshToken: this.refreshToken }),
+      body: JSON.stringify({ refreshToken }),
     });
     if (!res.ok) {
-      const errBody = await res.json().catch(() => ({})) as {
+      const errBody = (await res.json().catch(() => ({}))) as {
         error?: { code?: string; message?: string };
       };
       throw new MeshClientError(
@@ -90,10 +145,84 @@ export class MeshHubClient {
     }
     const tokens = (await res.json()) as AuthTokenResponse;
     this.accessToken = tokens.accessToken;
-    this.accessTokenExpiresAtMs = Date.parse(tokens.expiresAt);
+    this.accessTokenExpiresAtMs = parseExpiresAt(tokens.expiresAt);
     this.refreshToken = tokens.refreshToken;
+    this.tokenProvider?.save(tokens);
     this.onTokensRefreshed?.(tokens);
     return this.accessToken;
+  }
+
+  private async performRefresh(rejectedAccessToken?: string): Promise<string> {
+    const run = async (): Promise<string> => {
+      if (this.tokenProvider) {
+        const disk = this.tokenProvider.load();
+        if (!disk) {
+          // Stored credentials were removed (logout) or switched to a different Hub; never refresh or overwrite disk.
+          this.refreshToken = null;
+          throw new MeshClientError(
+            401,
+            "CREDENTIALS_UNAVAILABLE",
+            "Stored Hub credentials were removed or belong to another Hub. Run `ghcp-mesh login` to reconnect.",
+          );
+        }
+        const diskExp = parseExpiresAt(disk.expiresAt);
+        if (
+          this.isFresh(
+            disk.accessToken,
+            diskExp,
+            rejectedAccessToken,
+            Boolean(disk.refreshToken),
+          )
+        ) {
+          this.adoptSnapshot(disk, diskExp);
+          return this.accessToken;
+        }
+        if (disk.refreshToken && disk.refreshToken !== this.refreshToken) {
+          this.adoptSnapshot(disk, diskExp);
+        } else if (!disk.refreshToken) {
+          this.adoptSnapshot(disk, diskExp);
+        }
+      }
+
+      if (!this.refreshToken) {
+        return this.accessToken;
+      }
+
+      const attemptedRefreshToken = this.refreshToken;
+      try {
+        return await this.executeRefreshRequest(attemptedRefreshToken);
+      } catch (err) {
+        if (
+          this.tokenProvider &&
+          err instanceof MeshClientError &&
+          err.status === 401 &&
+          err.code === "INVALID_REFRESH_TOKEN"
+        ) {
+          const diskAfter = this.tokenProvider.load();
+          if (diskAfter) {
+            const diskExp = parseExpiresAt(diskAfter.expiresAt);
+            if (
+              this.isFresh(
+                diskAfter.accessToken,
+                diskExp,
+                rejectedAccessToken,
+                Boolean(diskAfter.refreshToken),
+              )
+            ) {
+              this.adoptSnapshot(diskAfter, diskExp);
+              return this.accessToken;
+            }
+            if (diskAfter.refreshToken && diskAfter.refreshToken !== attemptedRefreshToken) {
+              this.adoptSnapshot(diskAfter, diskExp);
+              return await this.executeRefreshRequest(diskAfter.refreshToken);
+            }
+          }
+        }
+        throw err;
+      }
+    };
+
+    return this.tokenProvider ? this.tokenProvider.withRefreshLock(run) : run();
   }
 
   async request<T>(
@@ -112,8 +241,8 @@ export class MeshHubClient {
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
 
-    if (res.status === 401 && retryAuth && this.refreshToken) {
-      await this.ensureValidAccessToken(true);
+    if (res.status === 401 && retryAuth && (this.refreshToken || this.tokenProvider)) {
+      await this.ensureValidAccessToken(true, token);
       return this.request<T>(method, pathname, body, false);
     }
 
@@ -461,8 +590,8 @@ export class MeshHubClient {
       },
       signal,
     });
-    if (res.status === 401 && this.refreshToken) {
-      const fresh = await this.ensureValidAccessToken(true);
+    if (res.status === 401 && (this.refreshToken || this.tokenProvider)) {
+      const fresh = await this.ensureValidAccessToken(true, token);
       res = await this.fetchFn(url, {
         method: "GET",
         headers: {

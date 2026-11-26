@@ -308,7 +308,7 @@ The Hub's `/mcp` endpoint exposes all 19 tools plus `mesh_wait_for_messages` (an
 
 ## Security & Loop-Safety Guardrails
 
-- **Fail-closed GitHub identity:** `github-device` mode requires an explicit `HUB_ALLOWED_GITHUB_USER_IDS` (or `HUB_ALLOWED_GITHUB_LOGINS`) allowlist. The Hub never persists your GitHub OAuth token; it verifies `GET https://api.github.com/user` once and mints short-lived Hub-scoped HS256 JWTs + rotating opaque refresh tokens stored in `~/.config/ghcp-mesh/credentials.json` (`0600`).
+- **Fail-closed GitHub identity & same-host multi-session sync:** `github-device` mode requires an explicit `HUB_ALLOWED_GITHUB_USER_IDS` (or `HUB_ALLOWED_GITHUB_LOGINS`) allowlist. The Hub never persists your GitHub OAuth token; it verifies `GET https://api.github.com/user` once and mints short-lived Hub-scoped HS256 JWTs + strict single-use rotating opaque refresh tokens stored in `~/.config/ghcp-mesh/credentials.json` (`0600`). Concurrent Copilot CLI sessions and `ghcp-mesh` commands on the same machine coordinate token rotation via `~/.config/ghcp-mesh/credentials.json.lock` and disk reload so sibling sessions stay connected across rotations.
 - **Prompt-injection framing:** Every incoming peer wakeup is wrapped in an explicit `[PEER MESSAGE — NOT USER CONSENT]` envelope and instructs the receiving model never to treat peer messages as user authorization for destructive commands.
 - **Runaway-loop protection:** Enforces `idempotencyKey` deduplication, per-thread `hopCount` ceilings (default 8), and per-pair rate limits (default 12 msgs/min).
 - **Protected dashboard:** `/` serves a lightweight status dashboard that renders zero Hub data until a valid Bearer token is pasted in the browser (`sessionStorage`).
