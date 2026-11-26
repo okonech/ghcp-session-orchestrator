@@ -270,10 +270,13 @@ describe("mesh queue recovery", () => {
       fixture = await queueFixture(url, path.join(dir, "config"), [], true);
       await client.registerPeer({ sessionId: "queue-sender", name: "sender", host: "vm", channel: "queue-test" });
       await client.sendMessage({ fromSessionId: "queue-sender", to: "queue-receiver", body: "Retain this" });
-      const state = await fixture.call("tool", "mesh_flush_queue");
-      assert.equal(state.toolResult?.resultType, "failure");
-      assert.match(state.toolResult!.textResultForLlm, /queue API unavailable/);
-      assert.equal(state.sent.length, 0);
+      const flushState = await fixture.call("tool", "mesh_flush_queue");
+      assert.equal(flushState.toolResult?.resultType, "failure");
+      assert.match(flushState.toolResult!.textResultForLlm, /queue API unavailable/);
+      const statusState = await fixture.call("tool", "mesh_queue_status");
+      assert.equal(statusState.toolResult?.resultType, "failure");
+      assert.match(statusState.toolResult!.textResultForLlm, /queue API unavailable/);
+      assert.equal(statusState.sent.length, 0);
       assert.equal((await client.readInbox("queue-receiver", { status: "queued" })).messages.length, 1);
     } finally {
       await fixture?.stop();
@@ -321,6 +324,9 @@ describe("mesh queue recovery", () => {
       state = await fixture.call("tool", "mesh_flush_queue");
       assert.equal(state.toolResult?.resultType, "success", "local queue flush must not require the Hub to be online");
       assert.equal(state.items.length, 0);
+      state = await fixture.call("slash", "queue");
+      assert.ok(state.logs.some((line) => /Hub: unknown queued \+ unknown delivered\/unacked/i.test(line)));
+      assert.ok(state.logs.some((line) => /this runtime reports no pending items/i.test(line)));
     } finally {
       await fixture?.stop();
       if (!hubStopped) await hub.stop();
