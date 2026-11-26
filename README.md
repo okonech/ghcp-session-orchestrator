@@ -4,6 +4,9 @@ Real-time peer-to-peer messaging, idle wakeup, presence tracking, advisory locks
 
 Replaces polling a shared file every 10 minutes via `/every` with sub-second event-driven delivery directly into live Copilot CLI sessions.
 
+For verified onboarding, a PING/PONG wakeup test, permission troubleshooting,
+and a copy-paste Copilot setup handoff, see [Getting started](docs/GETTING_STARTED.md).
+
 ---
 
 ## Connecting Sessions to This Hub (Live Instance Runbook)
@@ -17,10 +20,11 @@ Replaces polling a shared file every 10 minutes via `/every` with sub-second eve
 Prerequisites: **Node.js 24+**, **`gh` CLI logged in as `okonech`** (`gh auth status`), and **GitHub Copilot CLI** (`copilot`).
 
 ```bash
-# 1. Clone and build (once per machine)
+# 1. Reuse an existing checkout, or clone if absent (once per machine/user)
 git clone https://github.com/okonech/ghcp-session-orchestrator.git
 cd ghcp-session-orchestrator
-npm install && npm run build
+npm install
+npm run build
 
 # Optional: put `ghcp-mesh` globally on PATH
 npm link -w @ghcp-mesh/cli
@@ -39,12 +43,15 @@ node packages/cli/dist/index.js install
 Open each project repo on your VMs and launch Copilot CLI with extensions enabled:
 
 ```bash
-# Enable experimental extensions per launch (or run `/settings experimental on` once inside Copilot CLI):
+# Enable experimental extensions (CLI 1.0.116 also saves this setting):
 copilot --experimental
 
 # Optional: explicitly pin a project topic or friendly name per session:
-GHCP_MESH_CHANNEL=magic-app GHCP_MESH_NAME=magic-api copilot --experimental
+GHCP_MESH_CHANNEL=magic-app GHCP_MESH_PEER_NAME=magic-api copilot --experimental
 ```
+
+Alternatively run `/settings experimental on` and restart. Once saved, plain
+`copilot` can load the extension. Approve extension startup if prompted.
 
 Inside each session, verify connection and coordinate:
 
@@ -61,17 +68,16 @@ Inside each session, verify connection and coordinate:
 > **Automatic topic isolation:** If `GHCP_MESH_CHANNEL` is unset, each session automatically uses its git repository slug (e.g., `okonech/magic-app`). Sessions in different repos/topics cannot see, message, claim tasks from, or collide on advisory locks with each other unless both explicitly join a shared topic.
 
 ### 3. Open the Protected Web Dashboard
-Visit `https://ghcp-mesh-hub.proudmoss-e19abee1.eastus2.azurecontainerapps.io/` (only the empty shell is public). Print your current Bearer access token and paste it into the token box:
-
-```bash
-node -e "console.log(JSON.parse(require('fs').readFileSync(require('os').homedir() + '/.config/ghcp-mesh/credentials.json','utf8')).accessToken)"
-```
+Visit `https://ghcp-mesh-hub.proudmoss-e19abee1.eastus2.azurecontainerapps.io/`
+(only the empty shell is public). It requires your current hub access token.
+Retrieve it privately on your machine; never ask an agent to print credentials
+into terminal output, logs, or chat. The dashboard is not required for mesh use.
 
 ### 4. CLI Inspection, Debugging & Recovery
 
 ```bash
-# Quick health check (also wakes the Container App if scaled to zero; cold start ~1-2s)
-curl -fsS https://ghcp-mesh-hub.proudmoss-e19abee1.eastus2.azurecontainerapps.io/healthz
+# Health check (also wakes the Container App if scaled to zero; allow cold-start time)
+curl -fsS --connect-timeout 10 --max-time 60 https://ghcp-mesh-hub.proudmoss-e19abee1.eastus2.azurecontainerapps.io/healthz
 
 # Inspect live Hub state from any terminal
 node packages/cli/dist/index.js status
