@@ -59,6 +59,7 @@ export class MeshHubClient {
   private readonly tokenProvider?: MeshTokenProvider;
   private readonly refreshWindowMs: number;
   private refreshInFlight: Promise<string> | null = null;
+  private closing = false;
   private readonly fetchFn: typeof fetch;
 
   constructor(
@@ -98,6 +99,7 @@ export class MeshHubClient {
     forceRefresh = false,
     rejectedAccessToken?: string,
   ): Promise<string> {
+    this.assertOpen();
     const effectiveRejected =
       rejectedAccessToken ?? (forceRefresh && this.accessToken ? this.accessToken : undefined);
     if (
@@ -113,6 +115,7 @@ export class MeshHubClient {
 
     while (this.refreshInFlight) {
       const token = await this.refreshInFlight;
+      this.assertOpen();
       if (!effectiveRejected || token !== effectiveRejected) {
         return token;
       }
@@ -154,6 +157,7 @@ export class MeshHubClient {
 
   private async performRefresh(rejectedAccessToken?: string): Promise<string> {
     const run = async (): Promise<string> => {
+      this.assertOpen();
       if (this.tokenProvider) {
         const disk = this.tokenProvider.load();
         if (!disk) {
@@ -196,7 +200,8 @@ export class MeshHubClient {
           this.tokenProvider &&
           err instanceof MeshClientError &&
           err.status === 401 &&
-          err.code === "INVALID_REFRESH_TOKEN"
+          err.code === "INVALID_REFRESH_TOKEN" &&
+          !this.closing
         ) {
           const diskAfter = this.tokenProvider.load();
           if (diskAfter) {
@@ -225,27 +230,49 @@ export class MeshHubClient {
     return this.tokenProvider ? this.tokenProvider.withRefreshLock(run) : run();
   }
 
+  private assertOpen(): void {
+    if (this.closing) throw new Error("Mesh Hub client is shutting down.");
+  }
+
+  beginShutdown(): Promise<string> | null {
+    this.closing = true;
+    return this.refreshInFlight;
+  }
+
   async request<T>(
     method: string,
     pathname: string,
     body?: unknown,
     retryAuth = true,
+    signal?: AbortSignal,
   ): Promise<T> {
+    signal?.throwIfAborted();
     const token = await this.ensureValidAccessToken(false);
-    const res = await this.fetchFn(`${this.hubUrl}${pathname}`, {
+    this.assertOpen();
+    const res = await this.sendRequest(method, pathname, token, body, signal);
+
+    if (res.status === 401 && retryAuth && (this.refreshToken || this.tokenProvider)) {
+      signal?.throwIfAborted();
+      await this.ensureValidAccessToken(true, token);
+      return this.request<T>(method, pathname, body, false, signal);
+    }
+
+    return this.readResponse<T>(res, method, pathname);
+  }
+
+  private sendRequest(method: string, pathname: string, token: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
+    return this.fetchFn(`${this.hubUrl}${pathname}`, {
       method,
       headers: {
         Authorization: `Bearer ${token}`,
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal,
     });
+  }
 
-    if (res.status === 401 && retryAuth && (this.refreshToken || this.tokenProvider)) {
-      await this.ensureValidAccessToken(true, token);
-      return this.request<T>(method, pathname, body, false);
-    }
-
+  private async readResponse<T>(res: Response, method: string, pathname: string): Promise<T> {
     if (!res.ok) {
       const errBody = (await res.json().catch(() => ({}))) as {
         error?: { code?: string; message?: string };
@@ -274,8 +301,8 @@ export class MeshHubClient {
     channels?: string[];
     transport?: "extension-sse" | "mcp-only" | "sdk-worker";
     canPushWakeup?: boolean;
-  }): Promise<{ peer: PeerRecord; latestSeq: number }> {
-    return this.request("POST", "/api/v1/sessions/register", input);
+  }, signal?: AbortSignal): Promise<{ peer: PeerRecord; latestSeq: number }> {
+    return this.request("POST", "/api/v1/sessions/register", input, true, signal);
   }
 
   joinChannel(
@@ -341,8 +368,9 @@ export class MeshHubClient {
       status?: PeerStatus;
       currentTaskId?: string | null;
     },
+    signal?: AbortSignal,
   ): Promise<{ peer: PeerRecord }> {
-    return this.request("PATCH", `/api/v1/sessions/${encodeURIComponent(sessionId)}`, patch);
+    return this.request("PATCH", `/api/v1/sessions/${encodeURIComponent(sessionId)}`, patch, true, signal);
   }
 
   heartbeat(
@@ -353,16 +381,30 @@ export class MeshHubClient {
       currentTaskId?: string | null;
       renewLeases?: boolean;
     } = {},
+    signal?: AbortSignal,
   ): Promise<{ peer: PeerRecord; renewedTasks: number; renewedLocks: number }> {
     return this.request(
       "POST",
       `/api/v1/sessions/${encodeURIComponent(sessionId)}/heartbeat`,
       payload,
+      true,
+      signal,
     );
   }
 
   markOffline(sessionId: string): Promise<{ peer: PeerRecord }> {
     return this.request("POST", `/api/v1/sessions/${encodeURIComponent(sessionId)}/offline`, {});
+  }
+
+  async markOfflineOnShutdown(sessionId: string, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    const token = this.tokenProvider ? this.tokenProvider.load()?.accessToken : this.accessToken;
+    if (!token) {
+      throw new MeshClientError(401, "CREDENTIALS_UNAVAILABLE", "No stored Hub credentials for the offline request.");
+    }
+    const pathname = `/api/v1/sessions/${encodeURIComponent(sessionId)}/offline`;
+    const res = await this.sendRequest("POST", pathname, token, undefined, signal);
+    await this.readResponse(res, "POST", pathname);
   }
 
   watchPeer(
@@ -468,6 +510,8 @@ export class MeshHubClient {
     status?: TaskStatus;
     assignee?: string;
     readyOnly?: boolean;
+    includeTerminal?: boolean;
+    limit?: number;
     channel?: string;
     forSessionId?: string;
   }): Promise<{ tasks: TaskRecord[] }> {
@@ -475,6 +519,8 @@ export class MeshHubClient {
     if (opts?.status) params.set("status", opts.status);
     if (opts?.assignee) params.set("assignee", opts.assignee);
     if (opts?.readyOnly) params.set("ready_only", "true");
+    if (opts?.includeTerminal !== undefined) params.set("include_terminal", String(opts.includeTerminal));
+    if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
     if (opts?.channel) params.set("channel", opts.channel);
     if (opts?.forSessionId) params.set("for_session_id", opts.forSessionId);
     const qs = params.toString();

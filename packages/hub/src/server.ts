@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
+  MAX_TASK_LIST_LIMIT,
   ackMessageSchema,
   acquireLockSchema,
   broadcastMessageSchema,
@@ -10,6 +11,7 @@ import {
   devicePollSchema,
   githubTokenExchangeSchema,
   heartbeatSchema,
+  isTaskListLimit,
   joinChannelSchema,
   leaveChannelSchema,
   markDeliveredSchema,
@@ -447,10 +449,27 @@ export function createHubServer(
       const status = (url.searchParams.get("status") || undefined) as TaskStatus | undefined;
       const assignee = url.searchParams.get("assignee") || undefined;
       const readyOnly = url.searchParams.get("ready_only") === "true";
+      const includeTerminalParam = url.searchParams.get("include_terminal");
+      if (includeTerminalParam !== null && !["true", "false"].includes(includeTerminalParam)) {
+        throw new HubError(400, "VALIDATION_ERROR", "include_terminal must be true or false.");
+      }
+      const limitParam = url.searchParams.get("limit");
+      const limit = limitParam === null ? undefined : Number(limitParam);
+      if (limitParam !== null && (!/^\d+$/.test(limitParam) || !isTaskListLimit(Number(limitParam)))) {
+        throw new HubError(400, "VALIDATION_ERROR", `limit must be an integer from 1 to ${MAX_TASK_LIST_LIMIT}.`);
+      }
       const channel = url.searchParams.get("channel") || undefined;
       const forSessionId = url.searchParams.get("for_session_id") || undefined;
       sendJson(res, 200, {
-        tasks: store.listTasks({ status, assignee, readyOnly, channel, forSessionId }),
+        tasks: store.listTasks({
+          status,
+          assignee,
+          readyOnly,
+          includeTerminal: includeTerminalParam !== "false",
+          limit,
+          channel,
+          forSessionId,
+        }),
       });
       return;
     }

@@ -242,7 +242,7 @@ Sessions connected to the same Hub are **strictly isolated by topic/channel** (H
 - `/mesh leave <topic>` — unsubscribe from a topic (at least one topic must remain)
 - `/mesh peers` — list online/offline peers in your shared topics
 - `/mesh send <peer> <message>` — send a direct peer message (wakes idle target immediately)
-- `/mesh tasks` — show open and claimed tasks in your topics
+- `/mesh tasks [topic] [--all]` — show active tasks; add `--all` to include history
 - `/mesh locks` — list active advisory locks in your topics
 - `/mesh mute` / `/mesh unmute` — pause or resume automatic peer wakeup injection
 - `/mesh queue` — inspect this session's runtime queue separately from Hub inbox counts
@@ -296,6 +296,13 @@ it removes queued notifications. Shell/file/git permissions remain unchanged.
 - **Messaging:** `mesh_send_message`, `mesh_broadcast`, `mesh_read_inbox`, `mesh_ack_message`, `mesh_queue_status`, `mesh_flush_queue`
 - **Atomic Task Board:** `mesh_create_task`, `mesh_list_tasks`, `mesh_claim_task`, `mesh_renew_task_lease`, `mesh_complete_task`, `mesh_release_task`
 - **Advisory Locks:** `mesh_acquire_lock`, `mesh_release_lock`, `mesh_list_locks`
+
+`mesh_list_tasks({})` returns open, claimed, in-progress, and blocked tasks.
+Use `status: "completed"` for completed tasks or `include_terminal: true` for
+all statuses. Use `ready_only: true` for claimable tasks and `limit` (1–200) to
+bound results. Mesh tools emit compact JSON; send, broadcast, and acknowledge
+receipts no longer echo the message body. The inbox still
+returns full message text.
 
 ### Optional MCP-Only Fallback (Any MCP Client)
 If a client does not support Copilot CLI extensions, print the Streamable HTTP MCP configuration:

@@ -10,6 +10,7 @@ import {
   deriveDefaultChannel,
   normalizeChannelName,
   normalizePeerName,
+  TERMINAL_TASK_STATUSES,
   type HubPushEvent,
   type IdleSubscriptionRecord,
   type LockRecord,
@@ -1507,11 +1508,13 @@ export class HubStore {
     status?: TaskStatus;
     assignee?: string;
     readyOnly?: boolean;
+    includeTerminal?: boolean;
+    limit?: number;
     channel?: string;
     forSessionId?: string;
   }): TaskRecord[] {
     const clauses: string[] = [];
-    const params: string[] = [];
+    const params: (string | number)[] = [];
 
     if (filter?.forSessionId) {
       const requester = this.getPeer(filter.forSessionId);
@@ -1537,6 +1540,9 @@ export class HubStore {
       params.push(filter.status);
     } else if (filter?.readyOnly) {
       clauses.push(`status = 'open'`);
+    } else if (filter?.includeTerminal === false) {
+      clauses.push(`status NOT IN (${TERMINAL_TASK_STATUSES.map(() => "?").join(", ")})`);
+      params.push(...TERMINAL_TASK_STATUSES);
     }
 
     if (filter?.assignee) {
@@ -1545,13 +1551,16 @@ export class HubStore {
     }
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const sqlLimit = !filter?.readyOnly && filter?.limit !== undefined ? filter.limit : undefined;
+    if (sqlLimit !== undefined) params.push(sqlLimit);
     const rows = this.db
-      .prepare(`SELECT * FROM tasks ${where} ORDER BY priority DESC, created_at ASC`)
+      .prepare(`SELECT * FROM tasks ${where} ORDER BY priority DESC, created_at ASC${sqlLimit === undefined ? "" : " LIMIT ?"}`)
       .all(...params) as Record<string, unknown>[];
 
     const tasks = rows.map((r) => this.hydrateTaskInternal(r));
     if (filter?.readyOnly) {
-      return tasks.filter((t) => t.status === "open" && t.unmetDependencies.length === 0);
+      const ready = tasks.filter((t) => t.status === "open" && t.unmetDependencies.length === 0);
+      return filter.limit === undefined ? ready : ready.slice(0, filter.limit);
     }
     return tasks;
   }

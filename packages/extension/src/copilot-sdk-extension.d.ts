@@ -91,6 +91,10 @@ declare module "@microsoft/copilot-sdk/extension" {
     interaction?: {
       commands?: CommandDefinition[];
     };
+    events?: {
+      streaming?: boolean;
+      includeSubAgentStreamingEvents?: boolean;
+    };
     requestedEnvironmentVariables?: string[];
     suppressResumeEvent?: boolean;
   }

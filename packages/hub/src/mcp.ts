@@ -1,4 +1,18 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import {
+  MAX_TASK_LIST_LIMIT,
+  compactAckMessageResult,
+  compactInboxMessage,
+  compactLock,
+  compactLockAcquired,
+  compactPeer,
+  compactPeerAck,
+  compactSendMessageResult,
+  compactTask,
+  compactTaskCompleted,
+  compactTaskRef,
+  compactWatchPeerResult,
+} from "@ghcp-mesh/shared";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
@@ -8,7 +22,7 @@ import type { HubStore } from "./store.js";
 
 function okJson(data: unknown) {
   return {
-    content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
+    content: [{ type: "text" as const, text: JSON.stringify(data) }],
   };
 }
 
@@ -76,7 +90,7 @@ function createMeshMcpServer(
           transport: "mcp-only",
           canPushWakeup: false,
         });
-        return okJson({ peer });
+        return okJson(compactPeerAck(peer));
       } catch (err) {
         return errText(err);
       }
@@ -95,7 +109,7 @@ function createMeshMcpServer(
       try {
         const sessionId = resolveSession(args.session_id);
         const peer = store.joinChannel(sessionId, args.channel, args.set_primary);
-        return okJson({ peer });
+        return okJson(compactPeerAck(peer));
       } catch (err) {
         return errText(err);
       }
@@ -113,7 +127,7 @@ function createMeshMcpServer(
       try {
         const sessionId = resolveSession(args.session_id);
         const peer = store.leaveChannel(sessionId, args.channel);
-        return okJson({ peer });
+        return okJson(compactPeerAck(peer));
       } catch (err) {
         return errText(err);
       }
@@ -140,7 +154,7 @@ function createMeshMcpServer(
           channel: args.channel,
           forSessionId,
         });
-        return okJson({ peers });
+        return okJson({ peers: peers.map(compactPeer) });
       } catch (err) {
         return errText(err);
       }
@@ -176,12 +190,14 @@ function createMeshMcpServer(
           idempotencyKey: args.idempotency_key,
         });
         eventBus.publish(result.event);
-        return okJson({
-          message: result.message,
-          deduplicated: result.deduplicated,
-          recipientOnline: result.recipientOnline,
-          pushedLive: eventBus.isSessionConnected(result.message.toSessionId),
-        });
+        return okJson(
+          compactSendMessageResult({
+            message: result.message,
+            deduplicated: result.deduplicated,
+            recipientOnline: result.recipientOnline,
+            pushedLive: eventBus.isSessionConnected(result.message.toSessionId),
+          }),
+        );
       } catch (err) {
         return errText(err);
       }
@@ -247,7 +263,7 @@ function createMeshMcpServer(
           channel: args.channel,
           limit: args.limit,
         });
-        return okJson({ messages });
+        return okJson({ messages: messages.map(compactInboxMessage) });
       } catch (err) {
         return errText(err);
       }
@@ -266,11 +282,11 @@ function createMeshMcpServer(
         const sessionId = resolveSession(args.session_id);
         const existing = store.readInbox(sessionId, { status: "queued", limit: 25 });
         if (existing.length > 0) {
-          return okJson({ messages: existing, waited: false });
+          return okJson({ messages: existing.map(compactInboxMessage), waited: false });
         }
         await eventBus.waitForEvent(sessionId, args.timeout_seconds * 1000);
         const after = store.readInbox(sessionId, { status: "queued", limit: 25 });
-        return okJson({ messages: after, waited: true });
+        return okJson({ messages: after.map(compactInboxMessage), waited: true });
       } catch (err) {
         return errText(err);
       }
@@ -289,7 +305,7 @@ function createMeshMcpServer(
       try {
         const sessionId = resolveSession(args.session_id);
         const message = store.ackMessage(args.message_id, sessionId, args.note ?? null);
-        return okJson({ message });
+        return okJson(compactAckMessageResult(message));
       } catch (err) {
         return errText(err);
       }
@@ -316,7 +332,7 @@ function createMeshMcpServer(
           oneShot: args.one_shot,
           notifyOnOffline: args.notify_on_offline,
         });
-        return okJson(res);
+        return okJson(compactWatchPeerResult(res));
       } catch (err) {
         return errText(err);
       }
@@ -348,7 +364,7 @@ function createMeshMcpServer(
           branch: args.branch ?? null,
           createdBySessionId: args.created_by_session_id || defaultSessionId,
         });
-        return okJson({ task });
+        return okJson({ task: compactTaskRef(task) });
       } catch (err) {
         return errText(err);
       }
@@ -357,7 +373,7 @@ function createMeshMcpServer(
 
   server.tool(
     "mesh_list_tasks",
-    "List tasks visible in your subscribed topics/channels. Set ready_only=true to see open tasks whose dependencies are all complete.",
+    "List active tasks in your subscribed topics. Pass a status or include_terminal=true for history. Set ready_only=true for open tasks with no unmet dependencies.",
     {
       session_id: z.string().optional(),
       channel: z.string().min(1).max(128).optional(),
@@ -366,6 +382,8 @@ function createMeshMcpServer(
         .optional(),
       assignee: z.string().optional(),
       ready_only: z.boolean().default(false),
+      include_terminal: z.boolean().default(false),
+      limit: z.number().int().min(1).max(MAX_TASK_LIST_LIMIT).optional(),
     },
     async (args) => {
       try {
@@ -374,10 +392,12 @@ function createMeshMcpServer(
           status: args.status,
           assignee: args.assignee,
           readyOnly: args.ready_only,
+          includeTerminal: args.include_terminal,
+          limit: args.limit,
           channel: args.channel,
           forSessionId,
         });
-        return okJson({ tasks });
+        return okJson({ tasks: tasks.map(compactTask) });
       } catch (err) {
         return errText(err);
       }
@@ -401,7 +421,7 @@ function createMeshMcpServer(
           leaseSeconds: args.lease_seconds,
           branch: args.branch,
         });
-        return okJson({ task });
+        return okJson({ task: compactTask(task) });
       } catch (err) {
         return errText(err);
       }
@@ -429,7 +449,7 @@ function createMeshMcpServer(
           branch: args.branch,
           leaseSeconds: args.lease_seconds,
         });
-        return okJson({ task });
+        return okJson({ task: compactTaskRef(task) });
       } catch (err) {
         return errText(err);
       }
@@ -460,7 +480,7 @@ function createMeshMcpServer(
           notifyPeers: args.notify_peers,
         });
         eventBus.publish(res.events);
-        return okJson({ task: res.task, unblockedTasks: res.unblockedTasks });
+        return okJson(compactTaskCompleted(res));
       } catch (err) {
         return errText(err);
       }
@@ -484,7 +504,7 @@ function createMeshMcpServer(
           reason: args.reason,
           force: args.force,
         });
-        return okJson({ task });
+        return okJson({ task: compactTaskRef(task) });
       } catch (err) {
         return errText(err);
       }
@@ -511,7 +531,7 @@ function createMeshMcpServer(
           reason: args.reason ?? null,
           leaseSeconds: args.lease_seconds,
         });
-        return okJson({ lock });
+        return okJson(compactLockAcquired(lock));
       } catch (err) {
         return errText(err);
       }
@@ -553,7 +573,9 @@ function createMeshMcpServer(
     async (args) => {
       try {
         const forSessionId = args.session_id?.trim() || defaultSessionId?.trim();
-        return okJson({ locks: store.listLocks({ channel: args.channel, forSessionId }) });
+        return okJson({
+          locks: store.listLocks({ channel: args.channel, forSessionId }).map(compactLock),
+        });
       } catch (err) {
         return errText(err);
       }

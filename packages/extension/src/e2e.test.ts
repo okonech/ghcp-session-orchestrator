@@ -66,6 +66,11 @@ interface QueueSnapshot {
   steeringMessages: string[];
   interrupted: boolean;
   toolResult?: { resultType: string; textResultForLlm: string };
+  joinSessionSummary?: {
+    hasHooks: boolean;
+    hasHookHandlers: boolean;
+    events: Record<string, unknown> | null;
+  };
 }
 
 async function queueFixture(
@@ -98,7 +103,11 @@ async function queueFixture(
   let stderr = "";
   child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
   let nextId = 0;
-  const call = (method: string, args?: string): Promise<QueueSnapshot> =>
+  const call = (
+    method: string,
+    args?: string,
+    toolArgs?: Record<string, unknown>,
+  ): Promise<QueueSnapshot> =>
     new Promise((resolve, reject) => {
       const id = ++nextId;
       const timer = setTimeout(() => {
@@ -113,7 +122,7 @@ async function queueFixture(
         else resolve(result);
       };
       child.on("message", listener);
-      child.send({ id, method, args });
+      child.send({ id, method, args, toolArgs });
     });
   const stop = async () => {
     if (child.exitCode !== null || child.signalCode !== null) return;
@@ -628,6 +637,9 @@ describe("Hub + Extension end-to-end SSE push, ACA rollover, token refresh, and 
         "mcp-sess-c",
       );
       assert.notEqual(unblocked.result?.isError, true);
+      const sentText = unblocked.result!.content![0]!.text;
+      assert.doesNotMatch(sentText, /Bridged via MCP|\n/);
+      assert.equal(JSON.parse(sentText).message.toName, "mcp-b");
       await mcpCall(
         "tools/call",
         { name: "mesh_leave_channel", arguments: { channel: "magic-app" } },
@@ -652,12 +664,13 @@ describe("Hub + Extension end-to-end SSE push, ACA rollover, token refresh, and 
         ).result!.content![0]!.text,
       ) as { messages: Array<{ id: string }> };
       for (const m of inboxAck.messages) {
-        await mcpCall(
+        const ack = await mcpCall(
           "tools/call",
           { name: "mesh_ack_message", arguments: { message_id: m.id } },
           11,
           "mcp-sess-b",
         );
+        assert.deepEqual(JSON.parse(ack.result!.content![0]!.text), { ok: true, messageId: m.id, status: "acked" });
       }
 
       const startedWait = Date.now();
@@ -683,6 +696,27 @@ describe("Hub + Extension end-to-end SSE push, ACA rollover, token refresh, and 
       };
       assert.equal(payload.messages.length, 1);
       assert.equal(payload.messages[0]!.body, "Ping via MCP");
+
+      const taskInput = { description: "", dependsOn: [], labels: [], channel: "magic-app" };
+      const active = hub.store.createTask({ ...taskInput, title: "Active", priority: 40 });
+      const terminal = hub.store.createTask({ ...taskInput, title: "Completed", priority: 90 });
+      hub.store.claimTask(terminal.id, { sessionId: "mcp-sess-a" });
+      hub.store.completeTask(terminal.id, {
+        sessionId: "mcp-sess-a", status: "completed", summary: "", notifyPeers: false,
+      });
+      for (const [filters, expected] of [
+        [{}, [active.id]],
+        [{ status: "completed" }, [terminal.id]],
+        [{ include_terminal: true }, [terminal.id, active.id]],
+        [{ include_terminal: true, limit: 1 }, [terminal.id]],
+      ] as const) {
+        const result = await mcpCall("tools/call", {
+          name: "mesh_list_tasks", arguments: filters,
+        }, 14, "mcp-sess-a");
+        assert.notEqual(result.result?.isError, true);
+        const { tasks } = JSON.parse(result.result!.content![0]!.text) as { tasks: { id: string }[] };
+        assert.deepEqual(tasks.map((task) => task.id), expected);
+      }
     } finally {
       await hub.stop();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -957,6 +991,227 @@ describe("multi-session shared credentials refresh", () => {
       }
     } finally {
       await Promise.all(fixtures.map((f) => f.stop()));
+      await hub.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("events.jsonl footprint reduction", () => {
+  it("omits hooks and disables subagent streaming in joinSession while preserving graceful offline exit", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ghcp-mesh-hooks-"));
+    const hub = createHubServer(makeTestConfig(dir));
+    const handleRequest = hub.server.listeners("request")[0]!;
+    let presencePending = false;
+    let cancelPresence: (() => void) | undefined;
+    let releaseOffline: (() => void) | undefined;
+    let offlineRequests = 0;
+    hub.server.removeAllListeners("request");
+    hub.server.on("request", (req, res) => {
+      if (req.method === "PATCH" && req.url === "/api/v1/sessions/footprint-peer") {
+        hub.store.updatePeer("footprint-peer", { status: "busy" });
+        presencePending = true;
+        cancelPresence = () => res.destroy();
+      } else if (req.url === "/api/v1/sessions/footprint-peer/offline") {
+        offlineRequests++;
+        releaseOffline = () => handleRequest(req, res);
+      } else {
+        handleRequest(req, res);
+      }
+    });
+    const { url } = await hub.start();
+    const client = new MeshHubClient(url, { accessToken: "test-dev-secret-token" });
+    let ext: Awaited<ReturnType<typeof queueFixture>> | undefined;
+    try {
+      ext = await queueFixture(url, path.join(dir, "config"), [], false, {
+        sessionId: "footprint-peer",
+        peerName: "footprint-worker",
+      });
+      const snap = await ext.call("snapshot");
+      assert.equal(
+        snap.joinSessionSummary?.hasHooks,
+        false,
+        "joinSession must not pass hooks (SDK translates any handler to hasHandlers: true)",
+      );
+      assert.equal(snap.joinSessionSummary?.hasHookHandlers, false);
+      assert.equal(
+        snap.joinSessionSummary?.events?.includeSubAgentStreamingEvents,
+        false,
+        "joinSession must pass events.includeSubAgentStreamingEvents = false",
+      );
+
+      await ext.call("event", "assistant.turn_start");
+      await waitForCondition(() => presencePending);
+      await ext.call("event", "session.shutdown");
+      await waitForCondition(() => releaseOffline !== undefined);
+      let exited = false;
+      const stopped = ext.stop().then(() => { exited = true; });
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.equal(exited, false, "SIGTERM must wait for the in-flight offline request");
+      } finally {
+        releaseOffline!();
+        await stopped;
+      }
+      assert.equal(offlineRequests, 1);
+      assert.equal(hub.store.getPeer("footprint-peer")?.status, "offline");
+      const peer = await client.listPeers({ includeOffline: true, channel: "queue-test" });
+      assert.equal(peer.peers.find((p) => p.sessionId === "footprint-peer")?.status, "offline");
+    } finally {
+      cancelPresence?.();
+      await ext?.stop();
+      await hub.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("emits compact JSON, filters terminal tasks by default with include_terminal/limit, and trims mutation payloads", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ghcp-mesh-compact-"));
+    const hub = createHubServer(makeTestConfig(dir));
+    const { url } = await hub.start();
+    const client = new MeshHubClient(url, { accessToken: "test-dev-secret-token" });
+    let ext: Awaited<ReturnType<typeof queueFixture>> | undefined;
+    try {
+      await client.registerPeer({
+        sessionId: "peer-other",
+        name: "other-peer",
+        host: "vm-other",
+        channel: "queue-test",
+      });
+      ext = await queueFixture(url, path.join(dir, "config"), [], false, {
+        sessionId: "peer-compact",
+        peerName: "compact-peer",
+      });
+      const invoke = async (name: string, args: Record<string, unknown> = {}) => {
+        const { toolResult } = await ext!.call("tool", name, args);
+        assert.equal(toolResult?.resultType, "success", toolResult?.textResultForLlm);
+        return toolResult!.textResultForLlm;
+      };
+
+      // Seed active and terminal tasks
+      const open1 = (await client.createTask({ title: "Open task 1", description: "Long desc ".repeat(40), channel: "queue-test", priority: 90, createdBySessionId: "peer-compact" })).task;
+      const open2 = (await client.createTask({ title: "Open task 2", channel: "queue-test", priority: 80, createdBySessionId: "peer-compact" })).task;
+      const doneTask = (await client.createTask({ title: "Done task", description: "Huge historical ".repeat(80), channel: "queue-test", priority: 95, createdBySessionId: "peer-compact" })).task;
+      await client.claimTask(doneTask.id, { sessionId: "peer-compact" });
+      await client.completeTask(doneTask.id, { sessionId: "peer-compact", status: "completed", summary: "Finished summary ".repeat(40) });
+      const failedTask = (await client.createTask({ title: "Failed task", channel: "queue-test", priority: 60, createdBySessionId: "peer-compact" })).task;
+      await client.claimTask(failedTask.id, { sessionId: "peer-compact" });
+      await client.completeTask(failedTask.id, { sessionId: "peer-compact", status: "failed", summary: "Failed summary" });
+      const cancelledTask = (await client.createTask({ title: "Cancelled task", channel: "queue-test", priority: 50, createdBySessionId: "peer-compact" })).task;
+      await client.claimTask(cancelledTask.id, { sessionId: "peer-compact" });
+      await client.completeTask(cancelledTask.id, { sessionId: "peer-compact", status: "cancelled", summary: "Cancelled summary" });
+
+      // 1. Default mesh_list_tasks({}) omits terminal tasks and emits compact JSON (no pretty indentation)
+      const defaultTasksRaw = await invoke("mesh_list_tasks");
+      assert.ok(!defaultTasksRaw.includes("\n  "), `expected compact JSON, got: ${defaultTasksRaw.slice(0, 120)}`);
+      const defaultTasks = JSON.parse(defaultTasksRaw) as { tasks: Array<{ id: string; status: string }> };
+      assert.deepEqual(
+        defaultTasks.tasks.map((t) => t.id),
+        [open1.id, open2.id],
+        "mesh_list_tasks({}) must omit completed/failed/cancelled tasks by default",
+      );
+
+      // 2. limit caps returned tasks
+      const limitedTasks = JSON.parse(await invoke("mesh_list_tasks", { limit: 1 })) as { tasks: Array<{ id: string }> };
+      assert.deepEqual(limitedTasks.tasks.map((t) => t.id), [open1.id]);
+
+      // 3. Explicit status returns terminal tasks even when include_terminal is omitted
+      const completedOnly = JSON.parse(await invoke("mesh_list_tasks", { status: "completed" })) as { tasks: Array<{ id: string }> };
+      assert.deepEqual(completedOnly.tasks.map((t) => t.id), [doneTask.id]);
+
+      // 4. include_terminal: true returns active + terminal tasks
+      const allTasks = JSON.parse(await invoke("mesh_list_tasks", { include_terminal: true })) as { tasks: Array<{ id: string }> };
+      assert.equal(allTasks.tasks.length, 5);
+
+      // 5. Hub REST endpoint supports include_terminal=false and limit=1
+      const restResp = await fetch(
+        `${url}/api/v1/tasks?for_session_id=peer-compact&include_terminal=false&limit=1`,
+        { headers: { Authorization: "Bearer test-dev-secret-token" } },
+      );
+      assert.equal(restResp.status, 200);
+      const restJson = (await restResp.json()) as { tasks: Array<{ id: string }> };
+      assert.deepEqual(restJson.tasks.map((t) => t.id), [open1.id]);
+      assert.equal((await client.listTasks({ forSessionId: "peer-compact" })).tasks.length, 5);
+      await assert.rejects(() => client.listTasks({ limit: 0 }), /limit must be an integer/);
+      assert.equal((await ext.call("tool", "mesh_list_tasks", { limit: 201 })).toolResult?.resultType, "failure");
+
+      // Older Hubs ignore these two new query parameters.
+      hub.server.prependListener("request", (req) => {
+        if (!req.url?.startsWith("/api/v1/tasks?")) return;
+        const legacyUrl = new URL(req.url, url);
+        legacyUrl.searchParams.delete("include_terminal");
+        legacyUrl.searchParams.delete("limit");
+        req.url = `${legacyUrl.pathname}${legacyUrl.search}`;
+      });
+      assert.deepEqual(JSON.parse(await invoke("mesh_list_tasks", { limit: 1 })).tasks.map(
+        (task: { id: string }) => task.id,
+      ), [open1.id]);
+
+      // 6. Mutation tools return minimal confirmation payloads without echoing large body/description/summary
+      const bigBody = "PAYLOAD_BODY_MARKER_" + "x".repeat(4000);
+      const sendRaw = await invoke("mesh_send_message", {
+        to: "other-peer",
+        body: bigBody,
+        reply_requested: false,
+      });
+      assert.ok(!sendRaw.includes("\n  "));
+      assert.ok(!sendRaw.includes("PAYLOAD_BODY_MARKER_"), "mesh_send_message must not echo full body");
+      assert.ok(sendRaw.length < 400, `expected minimal mesh_send_message response, got ${sendRaw.length} bytes`);
+      assert.equal(JSON.parse(sendRaw).message.toName, "other-peer");
+      assert.equal((await client.readInbox("peer-other")).messages[0]?.body, bigBody);
+
+      const bcastRaw = await invoke("mesh_broadcast", { body: bigBody });
+      assert.ok(!bcastRaw.includes("PAYLOAD_BODY_MARKER_"), "mesh_broadcast must not echo full body");
+      assert.equal(JSON.parse(bcastRaw).sentCount, 1);
+
+      // Send a large incoming message and verify mesh_ack_message does not echo its body
+      const incoming = await client.sendMessage({
+        fromSessionId: "peer-other",
+        to: "compact-peer",
+        body: bigBody,
+      });
+      const { messages } = JSON.parse(await invoke("mesh_read_inbox"));
+      assert.equal(messages[0]?.body, bigBody);
+      assert.equal(messages[0]?.threadId, incoming.message.threadId);
+      assert.equal(messages[0]?.seq, incoming.message.seq);
+      const ackRaw = await invoke("mesh_ack_message", {
+        message_id: incoming.message.id,
+        note: "handled",
+      });
+      assert.ok(!ackRaw.includes("\n  "));
+      assert.ok(!ackRaw.includes("PAYLOAD_BODY_MARKER_"), "mesh_ack_message must not echo message body");
+      const ackParsed = JSON.parse(ackRaw) as { ok?: boolean; messageId?: string; status?: string };
+      assert.equal(ackParsed.ok, true);
+      assert.equal(ackParsed.messageId, incoming.message.id);
+      assert.equal(ackParsed.status, "acked");
+
+      // Create/update/complete task mutations do not echo large descriptions/notes/summaries
+      const bigDesc = "DESC_MARKER_" + "y".repeat(3000);
+      const createRaw = await invoke("mesh_create_task", {
+        title: "Compact mutation check",
+        description: bigDesc,
+      });
+      assert.ok(!createRaw.includes("DESC_MARKER_"), "mesh_create_task must not echo description");
+      const { task: created } = JSON.parse(createRaw) as { task: { id: string } };
+      assert.ok(created.id);
+
+      const claimRaw = await invoke("mesh_claim_task", { task_id: created.id });
+      assert.equal(JSON.parse(claimRaw).task.description, bigDesc);
+      assert.equal(JSON.parse(claimRaw).task.createdBySessionId, "peer-compact");
+      const updateRaw = await invoke("mesh_update_task", {
+        task_id: created.id,
+        status: "in_progress",
+        progress_note: "NOTE_MARKER_" + "z".repeat(2000),
+      });
+      assert.ok(!updateRaw.includes("NOTE_MARKER_"));
+
+      const completeRaw = await invoke("mesh_complete_task", {
+        task_id: created.id,
+        summary: "SUMMARY_MARKER_" + "w".repeat(2000),
+      });
+      assert.ok(!completeRaw.includes("SUMMARY_MARKER_"));
+    } finally {
+      await ext?.stop();
       await hub.stop();
       fs.rmSync(dir, { recursive: true, force: true });
     }

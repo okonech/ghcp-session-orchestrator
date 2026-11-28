@@ -1,6 +1,21 @@
 import * as os from "node:os";
 import {
   DEFAULT_HEARTBEAT_INTERVAL_MS,
+  MAX_TASK_LIST_LIMIT,
+  compactAckMessageResult,
+  compactBroadcastResult,
+  compactInboxMessage,
+  compactLock,
+  compactLockAcquired,
+  compactPeer,
+  compactPeerAck,
+  compactSendMessageResult,
+  compactTask,
+  compactTaskCompleted,
+  compactTaskRef,
+  compactWatchPeerResult,
+  filterTasksForTool,
+  isTaskListLimit,
   type HubPushEvent,
   type PeerRecord,
   type PeerStatus,
@@ -17,9 +32,12 @@ import {
 } from "./config.js";
 import { MeshQueueRecovery } from "./queue.js";
 
+const CLEANUP_TIMEOUT_MS = 750;
+const PRESENCE_DRAIN_TIMEOUT_MS = 200;
+
 function jsonResult(data: unknown) {
   return {
-    textResultForLlm: JSON.stringify(data, null, 2),
+    textResultForLlm: JSON.stringify(data),
     resultType: "success" as const,
   };
 }
@@ -51,8 +69,20 @@ async function main(): Promise<void> {
   let currentStatus: PeerStatus = "idle";
   let muted = config?.autoWakeup === false;
   let shuttingDown = false;
+  let cleanupPromise: Promise<void> | null = null;
+  const presenceWrites = new Set<Promise<unknown>>();
+  const presenceRequests = new AbortController();
   let queueRecovery: MeshQueueRecovery | null = null;
   let registeredAfterSeq = 0;
+
+  const trackPresence = async <T>(write: Promise<T>): Promise<T> => {
+    presenceWrites.add(write);
+    try {
+      return await write;
+    } finally {
+      presenceWrites.delete(write);
+    }
+  };
 
   const requireClient = (): { client: MeshHubClient; sessionId: string } => {
     if (!client || !sessionRef) {
@@ -82,7 +112,7 @@ async function main(): Promise<void> {
       ? [...new Set([...currentPeer.channels, ...defaultTopics.channels])]
       : defaultTopics.channels;
 
-    const { peer, latestSeq } = await hubClient.registerPeer({
+    const { peer, latestSeq } = await trackPresence(hubClient.registerPeer({
       sessionId,
       name,
       host,
@@ -94,7 +124,7 @@ async function main(): Promise<void> {
       channels,
       transport: "extension-sse",
       canPushWakeup: true,
-    });
+    }, presenceRequests.signal));
     registeredAfterSeq = latestSeq;
     currentPeer = peer;
     return peer;
@@ -106,6 +136,7 @@ async function main(): Promise<void> {
   };
 
   const connectToHub = async (session: JoinedSession): Promise<void> => {
+    if (shuttingDown) return;
     const activeConfig = loadMeshClientConfig(process.env);
     const activeCreds = loadMeshCredentials(process.env);
     if (!activeConfig || !activeCreds?.accessToken) {
@@ -130,6 +161,7 @@ async function main(): Promise<void> {
       await stream.stop();
       stream = null;
     }
+    if (shuttingDown) return;
 
     const hubClient = new MeshHubClient(activeConfig.hubUrl, {
       accessToken: activeCreds.accessToken,
@@ -142,15 +174,18 @@ async function main(): Promise<void> {
     client = hubClient;
 
     const peer = await registerCurrentPeer(hubClient, session.sessionId);
+    if (shuttingDown) return;
     const initialAfterSeq = registeredAfterSeq;
     try {
       await queueRecovery?.recover();
     } catch (err) {
+      if (shuttingDown) return;
       muted = true;
       await session.log(`[ghcp-mesh] Queue recovery failed; wakeups paused, Hub inbox retained. ${err instanceof Error ? err.message : String(err)} Retry /mesh unmute.`, {
         level: "warning", ephemeral: true,
       });
     }
+    if (shuttingDown) return;
 
     stream = new MeshSseStream({
       client: hubClient,
@@ -158,12 +193,15 @@ async function main(): Promise<void> {
       initialAfterSeq,
       onEvent: (ev) => handlePushEvent(ev),
       onPeerMissing: async () => {
+        if (shuttingDown) return;
         await registerCurrentPeer(hubClient, session.sessionId);
       },
       onConnected: async ({ reconnected, planned }) => {
+        if (shuttingDown) return;
         if (reconnected && !planned && !muted) await queueRecovery?.recover();
       },
       onError: (err) => {
+        if (shuttingDown) return;
         void session.log(`[ghcp-mesh] SSE reconnect error: ${err.message}`, {
           level: "warning",
           ephemeral: true,
@@ -176,13 +214,13 @@ async function main(): Promise<void> {
     heartbeatTimer = setInterval(() => {
       if (!client || !sessionRef || shuttingDown) return;
       const latestGit = detectGitWorkspace(process.cwd());
-      void client
-        .heartbeat(sessionRef.sessionId, {
+      void trackPresence(
+        client.heartbeat(sessionRef.sessionId, {
           status: currentStatus,
           branch: latestGit.branch,
           renewLeases: true,
-        })
-        .catch(() => {});
+        }, presenceRequests.signal),
+      ).catch(() => {});
     }, DEFAULT_HEARTBEAT_INTERVAL_MS);
     heartbeatTimer.unref();
 
@@ -192,20 +230,50 @@ async function main(): Promise<void> {
     );
   };
 
-  const cleanup = async (): Promise<void> => {
-    if (shuttingDown) return;
+  const cleanup = (): Promise<void> => {
+    if (cleanupPromise) return cleanupPromise;
     shuttingDown = true;
-    if (heartbeatTimer) {
-      clearInterval(heartbeatTimer);
-      heartbeatTimer = null;
-    }
-    if (stream) {
-      await stream.stop();
-      stream = null;
-    }
-    if (client && sessionRef) {
-      await client.markOffline(sessionRef.sessionId).catch(() => {});
-    }
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    void stream?.stop();
+    stream = null;
+    const activeClient = client;
+    const sessionId = sessionRef?.sessionId;
+    cleanupPromise = (async () => {
+      if (!activeClient || !sessionId) return;
+      const refresh = activeClient.beginShutdown();
+      const controller = new AbortController();
+      const deadline = new Promise<never>((_, reject) => {
+        controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
+      });
+      const timer = setTimeout(() => controller.abort(new Error("Hub shutdown deadline expired")), CLEANUP_TIMEOUT_MS);
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        // A presence write may have committed even if its response stalled. Reserve time for offline.
+        await Promise.race([
+          Promise.allSettled([...presenceWrites, refresh]),
+          new Promise<void>((resolve) => {
+            drainTimer = setTimeout(resolve, PRESENCE_DRAIN_TIMEOUT_MS);
+          }),
+        ]);
+        presenceRequests.abort();
+        await Promise.race([
+          deadline,
+          (async () => {
+            const [offline] = await Promise.allSettled([
+              activeClient.markOfflineOnShutdown(sessionId, controller.signal),
+              refresh,
+            ]);
+            if (offline.status === "rejected") throw offline.reason;
+          })(),
+        ]);
+      } catch (err) {
+        console.error("[ghcp-mesh] Could not mark peer offline; heartbeat expiry will recover:", err);
+      } finally {
+        if (drainTimer) clearTimeout(drainTimer);
+        clearTimeout(timer);
+      }
+    })();
+    return cleanupPromise;
   };
 
   const requireQueue = (): MeshQueueRecovery => {
@@ -231,7 +299,7 @@ async function main(): Promise<void> {
           hubUrl: client?.hubUrl ?? null,
           muted,
           status: currentStatus,
-          peer: currentPeer,
+          peer: currentPeer ? compactPeer(currentPeer) : null,
         });
       },
     },
@@ -282,7 +350,7 @@ async function main(): Promise<void> {
             ...(args.role !== undefined ? { role: args.role } : {}),
           });
           currentPeer = peer;
-          return jsonResult({ peer });
+          return jsonResult(compactPeerAck(peer));
         } catch (err) {
           return errorResult(err);
         }
@@ -309,7 +377,7 @@ async function main(): Promise<void> {
           const { client: hub, sessionId } = requireClient();
           const { peer } = await hub.joinChannel(sessionId, args.channel, args.set_primary ?? false);
           currentPeer = peer;
-          return jsonResult({ peer });
+          return jsonResult(compactPeerAck(peer));
         } catch (err) {
           return errorResult(err);
         }
@@ -332,7 +400,7 @@ async function main(): Promise<void> {
           const { client: hub, sessionId } = requireClient();
           const { peer } = await hub.leaveChannel(sessionId, args.channel);
           currentPeer = peer;
-          return jsonResult({ peer });
+          return jsonResult(compactPeerAck(peer));
         } catch (err) {
           return errorResult(err);
         }
@@ -376,7 +444,7 @@ async function main(): Promise<void> {
                   channels: currentPeer.channels,
                 }
               : null,
-            peers: res.peers,
+            peers: res.peers.map(compactPeer),
           });
         } catch (err) {
           return errorResult(err);
@@ -435,7 +503,7 @@ async function main(): Promise<void> {
             hopCount: args.hop_count,
             idempotencyKey: args.idempotency_key,
           });
-          return jsonResult(res);
+          return jsonResult(compactSendMessageResult(res));
         } catch (err) {
           return errorResult(err);
         }
@@ -477,7 +545,7 @@ async function main(): Promise<void> {
             repo: args.repo,
             role: args.role,
           });
-          return jsonResult(res);
+          return jsonResult(compactBroadcastResult(res));
         } catch (err) {
           return errorResult(err);
         }
@@ -510,7 +578,7 @@ async function main(): Promise<void> {
             limit: args.limit ?? 25,
             afterSeq: args.after_seq,
           });
-          return jsonResult(res);
+          return jsonResult({ messages: res.messages.map(compactInboxMessage) });
         } catch (err) {
           return errorResult(err);
         }
@@ -532,7 +600,7 @@ async function main(): Promise<void> {
         try {
           const { client: hub, sessionId } = requireClient();
           const res = await hub.ackMessage(args.message_id, sessionId, args.note);
-          return jsonResult(res);
+          return jsonResult(compactAckMessageResult(res.message));
         } catch (err) {
           return errorResult(err);
         }
@@ -560,7 +628,7 @@ async function main(): Promise<void> {
             channel: args.channel,
             oneShot: args.one_shot ?? true,
           });
-          return jsonResult(res);
+          return jsonResult(compactWatchPeerResult(res));
         } catch (err) {
           return errorResult(err);
         }
@@ -605,7 +673,7 @@ async function main(): Promise<void> {
             branch: args.branch ?? null,
             createdBySessionId: sessionId,
           });
-          return jsonResult(res);
+          return jsonResult({ task: compactTaskRef(res.task) });
         } catch (err) {
           return errorResult(err);
         }
@@ -614,7 +682,7 @@ async function main(): Promise<void> {
     {
       name: "mesh_list_tasks",
       description:
-        "List tasks visible in your subscribed topics/channels. Set ready_only=true to list open tasks with all dependencies completed.",
+        "List tasks visible in your subscribed topics/channels. Defaults to active tasks only (open, claimed, in_progress, blocked); pass status or include_terminal=true to include completed/failed/cancelled tasks. Set ready_only=true for open unblocked tasks.",
       parameters: {
         type: "object",
         properties: {
@@ -625,6 +693,16 @@ async function main(): Promise<void> {
           },
           assignee: { type: "string" },
           ready_only: { type: "boolean" },
+          include_terminal: {
+            type: "boolean",
+            description: "Include completed, failed, and cancelled tasks (default false; ignored when status is set)",
+          },
+          limit: {
+            type: "integer",
+            minimum: 1,
+            maximum: MAX_TASK_LIST_LIMIT,
+            description: "Optional maximum number of tasks to return",
+          },
         },
       },
       skipPermission: true,
@@ -633,17 +711,31 @@ async function main(): Promise<void> {
         status?: "open" | "claimed" | "in_progress" | "blocked" | "completed" | "failed" | "cancelled";
         assignee?: string;
         ready_only?: boolean;
+        include_terminal?: boolean;
+        limit?: number;
       }) => {
         try {
           const { client: hub, sessionId } = requireClient();
+          const includeTerminal = args.include_terminal === true;
+          const limit = args.limit;
+          if (limit !== undefined && !isTaskListLimit(limit)) {
+            throw new Error(`limit must be an integer from 1 to ${MAX_TASK_LIST_LIMIT}.`);
+          }
           const res = await hub.listTasks({
             forSessionId: sessionId,
             channel: args.channel,
             status: args.status,
             assignee: args.assignee,
             readyOnly: args.ready_only,
+            includeTerminal,
+            limit,
           });
-          return jsonResult(res);
+          const tasks = filterTasksForTool(res.tasks, {
+            status: args.status,
+            includeTerminal,
+            limit,
+          });
+          return jsonResult({ tasks: tasks.map(compactTask) });
         } catch (err) {
           return errorResult(err);
         }
@@ -671,7 +763,7 @@ async function main(): Promise<void> {
             branch: args.branch,
             leaseSeconds: args.lease_seconds,
           });
-          return jsonResult(res);
+          return jsonResult({ task: compactTask(res.task) });
         } catch (err) {
           return errorResult(err);
         }
@@ -705,7 +797,7 @@ async function main(): Promise<void> {
             progressNote: args.progress_note,
             branch: args.branch,
           });
-          return jsonResult(res);
+          return jsonResult({ task: compactTaskRef(res.task) });
         } catch (err) {
           return errorResult(err);
         }
@@ -746,7 +838,7 @@ async function main(): Promise<void> {
             prUrl: args.pr_url ?? null,
             notifyPeers: args.notify_peers ?? true,
           });
-          return jsonResult(res);
+          return jsonResult(compactTaskCompleted(res));
         } catch (err) {
           return errorResult(err);
         }
@@ -773,7 +865,7 @@ async function main(): Promise<void> {
             reason: args.reason,
             force: args.force,
           });
-          return jsonResult(res);
+          return jsonResult({ task: compactTaskRef(res.task) });
         } catch (err) {
           return errorResult(err);
         }
@@ -809,7 +901,7 @@ async function main(): Promise<void> {
             reason: args.reason ?? null,
             leaseSeconds: args.lease_seconds,
           });
-          return jsonResult(res);
+          return jsonResult(compactLockAcquired(res.lock));
         } catch (err) {
           return errorResult(err);
         }
@@ -860,7 +952,7 @@ async function main(): Promise<void> {
             forSessionId: sessionId,
             channel: args.channel,
           });
-          return jsonResult(res);
+          return jsonResult({ locks: res.locks.map(compactLock) });
         } catch (err) {
           return errorResult(err);
         }
@@ -889,7 +981,7 @@ async function main(): Promise<void> {
               "  /mesh name <peer-name>        Rename this session",
               "  /mesh role <role-text>        Set this session's role/specialty",
               "  /mesh send <peer> <msg>       Send a direct message to a peer in a shared topic",
-              "  /mesh tasks [topic]           List tasks in your subscribed topic(s)",
+              "  /mesh tasks [topic] [--all]   List active tasks (add --all for completed/failed/cancelled)",
               "  /mesh locks [topic]           List active advisory locks in your subscribed topic(s)",
               "  /mesh mute | unmute           Pause/resume automatic peer wakeups",
               "  /mesh queue                   Compare local runtime queue and Hub inbox counts",
@@ -1071,13 +1163,20 @@ async function main(): Promise<void> {
           return;
         }
         case "tasks": {
+          const showAll = rest.includes("--all");
+          const topic = rest.find((a) => !a.startsWith("--"));
           const { client: hub, sessionId } = requireClient();
-          const { tasks } = await hub.listTasks({
+          const res = await hub.listTasks({
             forSessionId: sessionId,
-            channel: rest[0],
+            channel: topic,
+            includeTerminal: showAll,
           });
+          const tasks = filterTasksForTool(res.tasks, { includeTerminal: showAll });
           if (tasks.length === 0) {
-            await session.log("[ghcp-mesh] No tasks in your topic(s).", { level: "info", ephemeral: true });
+            await session.log(
+              showAll ? "[ghcp-mesh] No tasks in your topic(s)." : "[ghcp-mesh] No active tasks in your topic(s).",
+              { level: "info", ephemeral: true },
+            );
             return;
           }
           const lines = tasks.map(
@@ -1140,12 +1239,8 @@ async function main(): Promise<void> {
     tools: {
       definitions: tools,
     },
-    hooks: {
-      handlers: {
-        onSessionEnd: async () => {
-          await cleanup();
-        },
-      },
+    events: {
+      includeSubAgentStreamingEvents: false,
     },
     interaction: {
       commands: [
@@ -1166,7 +1261,9 @@ async function main(): Promise<void> {
     if (currentStatus === nextStatus) return;
     currentStatus = nextStatus;
     if (!client || shuttingDown) return;
-    void client.updatePeer(session.sessionId, { status: nextStatus }).catch(() => {});
+    void trackPresence(
+      client.updatePeer(session.sessionId, { status: nextStatus }, presenceRequests.signal),
+    ).catch(() => {});
   };
 
   session.on("assistant.turn_start", () => pushStatus("busy"));
@@ -1175,12 +1272,19 @@ async function main(): Promise<void> {
     void cleanup();
   });
 
-  process.on("SIGTERM", () => {
+  const handleExitSignal = () => {
     void cleanup().finally(() => process.exit(0));
+  };
+  process.on("SIGTERM", handleExitSignal);
+  process.on("SIGINT", handleExitSignal);
+  process.on("beforeExit", () => {
+    if (cleanupPromise) return;
+    void cleanup();
   });
-  process.on("SIGINT", () => {
-    void cleanup().finally(() => process.exit(0));
-  });
+  if (process.env.SESSION_ID && !process.stdin.isTTY) {
+    process.stdin.once("end", handleExitSignal);
+    process.stdin.once("close", handleExitSignal);
+  }
 
   try {
     await connectToHub(session);

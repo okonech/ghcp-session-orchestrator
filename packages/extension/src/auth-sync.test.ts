@@ -64,6 +64,50 @@ function makeAuthResponse(
   };
 }
 
+it("marks a shutting-down peer offline without rotating a still-valid access token", async () => {
+  const expiresAt = new Date(Date.now() + 60_000).toISOString();
+  const calls: string[] = [];
+  const client = new MeshHubClient("http://hub.test", { accessToken: "at-1", refreshToken: "rt-1", expiresAt },
+    async (url, opts) => {
+      calls.push(new URL(String(url)).pathname);
+      if (String(url).endsWith("/auth/token/refresh")) {
+        return Response.json(makeAuthResponse("at-2", "rt-2", expiresAt));
+      }
+      assert.equal(new Headers(opts?.headers).get("Authorization"), "Bearer at-1");
+      return Response.json({ peer: { status: "offline" } });
+    });
+  assert.equal(client.beginShutdown(), null);
+  await client.markOfflineOnShutdown("test", AbortSignal.timeout(750));
+  assert.deepEqual(calls, ["/api/v1/sessions/test/offline"]);
+});
+
+it("allows a refresh already sent to the Hub to persist during shutdown", async () => {
+  const expiresAt = new Date(Date.now() + 60_000).toISOString();
+  const refreshResponse = Promise.withResolvers<Response>();
+  const refreshSent = Promise.withResolvers<void>();
+  let stored = makeAuthResponse("at-1", "rt-1", expiresAt);
+  const client = new MeshHubClient("http://hub.test", {
+    ...stored,
+    tokenProvider: {
+      load: () => stored,
+      save: (tokens) => { stored = tokens; },
+      withRefreshLock: (operation) => operation(),
+    },
+  }, async () => {
+    refreshSent.resolve();
+    return refreshResponse.promise;
+  });
+
+  const refresh = client.ensureValidAccessToken();
+  await refreshSent.promise;
+  const pending = client.beginShutdown();
+  refreshResponse.resolve(Response.json(makeAuthResponse("at-2", "rt-2", expiresAt)));
+  assert.equal(await pending, "at-2");
+  assert.equal(await refresh, "at-2");
+  assert.equal(stored.refreshToken, "rt-2");
+  await assert.rejects(() => client.ensureValidAccessToken(true), /shutting down/);
+});
+
 describe("cross-process file locking and secure writes", () => {
   it("serializes concurrent lock holders and cleans up lockfile on release", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ghcp-mesh-lock-serial-"));

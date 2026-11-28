@@ -22,7 +22,7 @@ Before building `ghcp-mesh`, we evaluated existing open-source tools against the
 │  Copilot CLI (--experimental)                                           │
 │   └─ ~/.copilot/extensions/ghcp-mesh/extension.mjs (48 KB ESM bundle)   │
 │        ├─ joinSession() ──► 21 mesh_* tools + /mesh slash command       │
-│        ├─ session.on('session.idle' | 'user.message') ──► presence sync │
+│        ├─ assistant.turn_start / session.idle ──► presence sync         │
 │        ├─ MeshSseStream (GET /api/v1/events?after_seq=N)                │
 │        └─ Wakeup injector ──► session.send({ mode: enqueue|immediate }) │
 └─────────────────────────────────┬───────────────────────────────────────┘
@@ -163,6 +163,55 @@ installing the rebuilt extension and reloading it on each owning session; no
 Hub deployment or DB migration is required. Rollback reinstalls the earlier
 extension bundle.
 
+### 3.7 Copilot CLI Session Log Footprint
+
+The extension does not register SDK hooks. Copilot CLI 1.0.117's SDK sends one
+`hasHandlers` flag for all hook types; registering only `onSessionEnd` caused
+the runtime to log unrelated hook starts/ends, including duplicated tool input.
+Mesh also opts out of subagent streaming events on its SDK connection. This
+does not disable subagent logging in the CLI itself or hooks owned by others.
+
+The shutdown event, parent transport EOF, and process signals share one
+best-effort offline update. Cleanup stops heartbeats and SSE, gives in-flight
+presence requests up to 200 ms to drain, and cancels outstanding requests
+before marking the peer offline within a 750 ms total budget. The offline
+request uses an existing access token without rotating it. An already-started
+rotation can finish persisting within the same budget. The Hub's heartbeat
+expiry covers hard crashes and missed updates.
+
+The extension and MCP tools emit compact JSON and use short mutation receipts.
+Inbox reads keep full bodies and message/thread identifiers. Task claims keep
+the description and other work context, including the creator's stable session
+ID; other task mutations return references rather than echoing descriptions,
+progress notes, or summaries. No persisted records are shortened. The catch-up
+prompt remains explicitly separate from user consent and directs the agent to
+page and acknowledge the durable inbox.
+
+`mesh_list_tasks` defaults to active statuses: `open`, `claimed`, `in_progress`,
+and `blocked`. An explicit `status` overrides `include_terminal`; `ready_only`
+still requires open tasks with all dependencies complete. The optional integer
+`limit` (1–200) is applied after filtering in priority order (oldest first on
+equal priority). REST continues to include all statuses by default and return
+full records. The extension also filters/limits results from older Hubs that
+ignore the new REST parameters.
+
+Local conformance (Copilot CLI 1.0.117): against a disposable loopback Hub,
+fresh sessions each ran `bash`, `view`, `mesh_whoami`, two task listings and
+`mesh_send_message`. The previous bundle produced 32 hook events (16,336
+bytes) in a 111,041-byte log; the updated bundle produced zero in an
+81,894-byte log and zero again in a 63,757-byte rerun after review. The logs
+confirmed compact task results with one active task by default and two with
+history enabled. Separate `/exit` and `SIGTERM` checks left both peers offline
+on the Hub. Regressions are retained in `packages/extension/src/e2e.test.ts`,
+`packages/extension/src/auth-sync.test.ts`, and `packages/hub/src/store.test.ts`.
+All 42 tests passed with `npm run check`, along with `npm run typecheck`.
+
+Roll out by rebuilding and reinstalling the extension, then reloading it in
+each owning session. The Hub upgrade adds server-side task filtering and the
+MCP response changes; the native extension does not depend on upgrade order.
+No database migration is needed. This reduces newly written events; it does
+not rewrite old logs. Rollback restores the previous bundle and Hub image.
+
 ---
 
 ## 4. REST, SSE & MCP Endpoints
@@ -189,7 +238,7 @@ extension bundle.
 | `GET /api/v1/messages/inbox` | Bearer JWT | List inbox / thread messages (`?session_id=&channel=`) |
 | `POST /api/v1/messages/:id/delivered` | Bearer JWT | Mark message delivered into recipient session runtime |
 | `POST /api/v1/messages/:id/ack` | Bearer JWT | Acknowledge message with optional note |
-| `GET/POST /api/v1/tasks` | Bearer JWT | List or create topic-scoped dependency-aware tasks |
+| `GET/POST /api/v1/tasks` | Bearer JWT | List or create topic-scoped dependency-aware tasks; GET supports `include_terminal=false` and `limit=1..200` |
 | `POST /api/v1/tasks/:id/{claim,renew,complete,release}` | Bearer JWT | Atomic task ownership lifecycle & same-topic dependent unblocking |
 | `GET/POST/DELETE /api/v1/locks` | Bearer JWT | Acquire/renew/release/list per-topic advisory resource locks `(channel, resource)` |
 | `GET /api/v1/events` | Bearer JWT | Real-time SSE stream (`?session_id=...&after_seq=...`) |

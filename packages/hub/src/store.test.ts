@@ -576,4 +576,48 @@ describe("HubStore", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("filters terminal tasks when includeTerminal=false and applies limit after readyOnly filtering", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ghcp-mesh-task-filter-"));
+    const store = new HubStore(storeOpts(dir));
+    try {
+      const peer = store.registerPeer({ sessionId: "s-filter", name: "worker", host: "vm", channel: "proj" });
+      const createTask = (title: string, priority: number, dependsOn: string[] = []) =>
+        store.createTask({
+          title, priority, dependsOn, description: "", labels: [], channel: "proj",
+          createdBySessionId: peer.sessionId,
+        });
+      const dep = createTask("Prereq", 50);
+      const blockedHigh = createTask("High priority blocked", 99, [dep.id]);
+      const readyMid = createTask("Ready mid", 60);
+      const done = createTask("Done", 80);
+      for (const [task, status] of [
+        [done, "completed"], [createTask("Failed", 70), "failed"], [createTask("Cancelled", 65), "cancelled"],
+      ] as const) {
+        store.claimTask(task.id, { sessionId: peer.sessionId });
+        store.completeTask(task.id, { sessionId: peer.sessionId, status, summary: "", notifyPeers: false });
+      }
+
+      // Default REST/store behavior preserves all tasks when includeTerminal is omitted
+      assert.equal(store.listTasks({ channel: "proj" }).length, 6);
+
+      // includeTerminal: false omits completed/failed/cancelled
+      const active = store.listTasks({ channel: "proj", includeTerminal: false });
+      assert.deepEqual(
+        active.map((t) => t.id),
+        [blockedHigh.id, readyMid.id, dep.id],
+      );
+
+      // Explicit status overrides includeTerminal: false
+      const completedOnly = store.listTasks({ channel: "proj", status: "completed", includeTerminal: false });
+      assert.deepEqual(completedOnly.map((t) => t.id), [done.id]);
+
+      // limit is applied AFTER readyOnly filtering (so blockedHigh at priority 99 does not consume limit=1)
+      const readyLimited = store.listTasks({ channel: "proj", readyOnly: true, limit: 1 });
+      assert.deepEqual(readyLimited.map((t) => t.id), [readyMid.id]);
+    } finally {
+      store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

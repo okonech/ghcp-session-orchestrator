@@ -24,6 +24,13 @@ export async function joinSession(options: JoinSessionOptions = {}) {
   const logs: string[] = [];
   const steeringMessages: string[] = [];
   const handlers = new Map<string, ((event: SessionEvent) => void)[]>();
+  const rawOptions = options as Record<string, unknown>;
+  const rawHooks = rawOptions.hooks as { handlers?: Record<string, unknown> } | undefined;
+  const joinSessionSummary = {
+    hasHooks: Boolean(rawHooks),
+    hasHookHandlers: Boolean(rawHooks?.handlers && Object.values(rawHooks.handlers).some(Boolean)),
+    events: (rawOptions.events as Record<string, unknown> | undefined) ?? null,
+  };
   let counter = 0;
   let removeFailure = false;
   let sendFailure = false;
@@ -74,7 +81,9 @@ export async function joinSession(options: JoinSessionOptions = {}) {
     },
   };
 
-  process.on("message", (request: { id: number; method: string; args?: string }) => {
+  process.on(
+    "message",
+    (request: { id: number; method: string; args?: string; toolArgs?: Record<string, unknown> }) => {
     void (async () => {
       let toolResult: unknown;
       switch (request.method) {
@@ -107,13 +116,26 @@ export async function joinSession(options: JoinSessionOptions = {}) {
         case "tool": {
           const tool = options.tools?.definitions?.find((definition) => definition.name === request.args);
           if (!tool?.handler) throw new Error(`Unknown fixture tool ${request.args}`);
-          toolResult = await tool.handler({}, {
-            sessionId: session.sessionId, toolCallId: "fixture-call", toolName: tool.name, arguments: {},
+          const toolArgs = request.toolArgs ?? {};
+          toolResult = await tool.handler(toolArgs, {
+            sessionId: session.sessionId,
+            toolCallId: "fixture-call",
+            toolName: tool.name,
+            arguments: toolArgs,
           });
           break;
         }
       }
-      process.send?.({ id: request.id, items, sent, logs, steeringMessages, interrupted, toolResult });
+      process.send?.({
+        id: request.id,
+        items,
+        sent,
+        logs,
+        steeringMessages,
+        interrupted,
+        toolResult,
+        joinSessionSummary,
+      });
     })().catch((err: Error) => {
       process.send?.({ id: request.id, error: err.message });
     });
